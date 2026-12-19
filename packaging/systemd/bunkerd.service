@@ -1,0 +1,27 @@
+[Unit]
+Description=BunkerDesk Topological Network Isolation Daemon
+After=systemd-tmpfiles-setup.service
+Before=display-manager.service
+
+[Service]
+Type=simple
+User=bunkerdesk
+Group=bunkerdesk
+ExecStart=/usr/bin/bunkerd
+Restart=on-failure
+RestartSec=2s
+RuntimeDirectory=bunkerdesk
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_KILL
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_KILL
+NoNewPrivileges=true
+# PrivateMounts=no is required so nsfs bind-mounts (/run/netns/<name>) propagate to the host mount namespace for `bunker exec`.
+PrivateMounts=no
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

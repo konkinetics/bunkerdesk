@@ -1,0 +1,116 @@
+.\" BunkerDesk daemon manual page (v1.1.0)
+.TH BUNKERD 8 "December 2026" "BunkerDesk 1.1.0" "System Administration"
+.SH NAME
+bunkerd \- BunkerDesk Topological Network Isolation Daemon
+.SH SYNOPSIS
+.B bunkerd
+[\fB\-\-once\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR]
+.SH DESCRIPTION
+.B bunkerd
+is the least-privilege system daemon for BunkerDesk. Started early at boot
+(\fBAfter=systemd\-tmpfiles\-setup.service\fR, \fBBefore=display\-manager.service\fR),
+it orchestrates Linux kernel network namespaces (\fI/run/netns/<name>\fR), IPv4-only
+WireGuard interfaces (with IPv6 disabled inside each namespace and zero-trace key
+streaming over \fIstdin\fR), per-namespace DNS configuration
+(\fI/etc/netns/<name>/resolv.conf\fR) backed by an in-namespace UDP/TCP DNS forwarder on
+\fB127.0.0.53:53\fR, event-driven Netlink monitoring, and \fI/proc\fR namespace-inode
+process inspection and signaling (\fBSIGSTOP\fR, \fBSIGCONT\fR, \fBSIGKILL\fR).
+.PP
+To preserve a strict Zero-Trust boundary,
+.B bunkerd
+never spawns arbitrary user applications. It binds a group-accessible Unix domain socket
+at \fI/run/bunkerdesk/daemon.sock\fR (mode \fB0660\fR, directory \fB0750\fR) protected by
+an exclusive
+.BR flock (2)
+guard (\fIdaemon.sock.lock\fR) and active-listener check.
+.SH TUNNEL RESILIENCE
+.TP
+.B L1 \- Topological Fail-Closed Kill-Switch
+Each bunker namespace contains only loopback (\fBlo\fR) and its virtual \fBwg_*\fR
+interface. If a VPN peer drops, processes have no physical NIC or fallback route to leak onto.
+.TP
+.B L2 \- Fast Stabilization & Exponential-Backoff Self-Healing
+After daemon startup, wake from sleep, \fBUpBunker\fR, or tunnel degradation,
+.B bunkerd
+runs a fast stabilization poll (\fB6 x 3s\fR) before returning to low-power idle polling
+(\fB30s\fR / \fB3600s\fR), automatically re-resolving and refreshing degraded WireGuard
+endpoints with exponential backoff (\fB5s \-> 15s \-> 30s \-> 60s\fR).
+.TP
+.B L3 \- Zero-Downtime Reconnect & Volatile RAM Registry
+Manual \fBReconnectBunker\fR requests (\fBbunker reconnect\fR) refresh peer endpoints and
+restart the in-bunker DNS forwarder in place without closing active applications.
+Non-secret metadata for managed tunnels is persisted across daemon restarts in volatile
+RAM storage (\fI/run/bunkerdesk/managed_tunnels.bin\fR, mode \fB0600\fR).
+.SH OPTIONS
+.TP
+.B \-\-once
+Serve a single IPC request and exit cleanly (used for automated diagnostics and tests).
+.TP
+.B \-h, \-\-help
+Print usage, required Linux capabilities, and runtime paths and exit.
+.TP
+.B \-V, \-\-version
+Print version information and exit.
+.SH CAPABILITIES
+When run by
+.BR systemd (1)
+as the unprivileged \fBbunkerdesk\fR user and group,
+.B bunkerd
+operates with \fBNoNewPrivileges=true\fR, \fBPrivateMounts=no\fR (required so
+\fI/run/netns/<name>\fR mounts propagate to the host mount namespace), and ambient Linux
+capabilities:
+.BR CAP_NET_BIND_SERVICE ,
+.BR CAP_NET_ADMIN ,
+.BR CAP_NET_RAW ,
+.BR CAP_SYS_ADMIN ,
+.BR CAP_SYS_PTRACE ,
+and
+.BR CAP_KILL .
+.SH SYSTEMD SERVICE ISOLATION
+Any background system daemon (for example \fBmonerod\fR, \fBsnowflake\-proxy\fR,
+\fBtransmission\-daemon\fR, or \fBlibp2p\-relay\fR) can be locked permanently into a
+headless bunker namespace using five standard
+.BR systemd.service (5)
+directives:
+.PP
+.nf
+[Unit]
+BindsTo=bunkerdesk\-tunnel\-vpn\-relay.service
+After=bunkerdesk\-tunnel\-vpn\-relay.service
+
+[Service]
+NetworkNamespacePath=/run/netns/vpn\-relay
+BindReadOnlyPaths=/etc/netns/vpn\-relay/resolv.conf:/etc/resolv.conf
+NoNewPrivileges=true
+.fi
+.SH ENVIRONMENT
+.TP
+.B BUNKER_SOCKET
+Override the IPC Unix domain socket path (default: \fI/run/bunkerdesk/daemon.sock\fR).
+.SH FILES
+.TP
+.I /run/bunkerdesk/daemon.sock
+Group-accessible (\fB0660\fR) IPC socket for
+.BR bunker (1)
+and
+.BR bunker\-ui (1).
+.TP
+.I /run/bunkerdesk/daemon.sock.lock
+Exclusive
+.BR flock (2)
+single-instance lock file.
+.TP
+.I /run/bunkerdesk/managed_tunnels.bin
+Volatile RAM-only (\fB0600\fR) managed tunnel registry (contains zero cryptographic keys).
+.TP
+.I /run/netns/<name>
+Kernel network namespace mount points (\fB0755\fR \fIbunkerdesk:bunkerdesk\fR).
+.TP
+.I /etc/netns/<name>/resolv.conf
+Per-namespace DNS configuration bound to \fB127.0.0.53\fR (WireGuard) or offline comments
+(Air-Gap).
+.SH SEE ALSO
+.BR bunker (1),
+.BR bunker\-ui (1),
+.BR ip\-netns (8),
+.BR systemd.service (5)

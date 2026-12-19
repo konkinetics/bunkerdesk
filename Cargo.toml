@@ -1,0 +1,29 @@
+[workspace]
+# Four isolated Open Core workspace crates following the "Waiter & Chef" privilege separation model
+members = [
+    "bunker-ipc",    # Shared IPC protocol and message definitions (library)
+    "bunker-store",  # Persistent encrypted session store and permission auditor (library)
+    "bunkerd",       # Privileged kernel & netns daemon (root)
+    "bunker"         # Command-line utility (user)
+]
+resolver = "2"
+
+[workspace.package]
+version = "1.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Konkinetics Dev <konkinetics@proton.me>"]
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+bincode = "1.3"
+anyhow = "1.0"
+zeroize = { version = "1.8", features = ["derive", "serde"] }
+
+[profile.release]
+# Lean IT: Binary size and performance optimization
+opt-level = "z"     # Optimize for binary size
+lto = true          # Enable Link Time Optimization (dead code elimination)
+codegen-units = 1   # Maximize optimization across the crate graph
+panic = "abort"     # Abort immediately on panic (removes unwinding overhead)
+strip = true        # Strip debug symbols from the final binary

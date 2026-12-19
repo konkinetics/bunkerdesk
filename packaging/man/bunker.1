@@ -1,0 +1,214 @@
+.\" BunkerDesk CLI manual page (v1.1.0)
+.TH BUNKER 1 "December 2026" "BunkerDesk 1.1.0" "User Commands"
+.SH NAME
+bunker \- Zero-Trust Topological VPN & Air-Gap Isolation CLI
+.SH SYNOPSIS
+.B bunker
+.I COMMAND
+[\fIOPTIONS\fR] [\fIARGS...\fR]
+.br
+.B bunker
+[\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR]
+.br
+.B bunker help
+[\fICOMMAND\fR]
+.SH DESCRIPTION
+.B bunker
+is the unprivileged command-line client and Zero-Trust execution gateway for BunkerDesk.
+It communicates with
+.BR bunkerd (8)
+over a permission-restricted Unix Domain Socket to provision, inspect, and control Linux
+kernel network namespaces (\fBnetns\fR) backed by IPv4-only WireGuard VPN tunnels or
+autonomous offline Air-Gap (\fBlo\fR-only) sandboxes.
+.PP
+Applications launched via
+.B bunker exec
+enter the target network namespace (\fBCLONE_NEWNET\fR), bind-mount the namespace's
+isolated \fIresolv.conf\fR, permanently and irreversibly drop all root privileges back
+to the calling user (\fBinitgroups\fR, \fBsetresgid\fR, \fBsetresuid\fR,
+\fBPR_SET_NO_NEW_PRIVS\fR), and apply per-bunker XDG/browser profile isolation, a sterile
+per-bunker D-Bus session bus, and ephemeral RAM web-link opener shims so clicked HTTP/HTTPS
+links stay inside the same bunker.
+.SH COMMANDS
+.SS Monitoring & Diagnostics
+.TP
+.B status
+Show live interface state, assigned tunnel IPv4, probe target, and L2/L3 health hints
+for all discovered VPN and Air-Gap bunkers (default command when invoked without arguments).
+.TP
+.B ps [\fB\-\-json\fR]
+List active bunkers and every process running inside each namespace (\fBPID\fR,
+\fBRunning\fR/\fBPaused\fR state, and command line) in human-readable text or JSON.
+.TP
+.B ping
+Send an IPC heartbeat to
+.BR bunkerd (8)
+and verify \fBPONG\fR liveness.
+.TP
+.B doctor [\fB\-\-fix\fR]
+Run the 5-point host readiness and security audit: [1/5] host tools (\fBip\fR, \fBwg\fR,
+\fBsysctl\fR), [2/5] \fBbunkerdesk\fR group and active session membership, [3/5] daemon
+socket and \fBPONG\fR health, [4/5] passwordless execution gateway, and [5/5] \fB0700\fR/\fB0600\fR
+secret and license permissions. Pass \fB\-\-fix\fR to automatically repair file and
+directory permissions.
+.SS Lifecycle & Configuration
+.TP
+.B new \fIalias\fR (\fB\-\-config\fR \fIpath\fR | \fB\-\-air\-gap\fR) [\fB\-\-headless\fR] [\fB\-\-force\fR]
+Save an encrypted WireGuard profile or Air-Gap definition to \fIsessions.json\fR (\fB0600\fR)
+and immediately bring up the bunker namespace. Pass \fB\-\-force\fR to overwrite an
+existing saved alias.
+.TP
+.B up [\fIalias\fR] [\fB\-\-headless\fR] [\fB\-\-netns\fR \fIname\fR] [\fB\-\-config\fR \fIfile\fR | \fB\-\-air\-gap\fR]
+Activate a saved bunker alias, or provision a namespace directly from a WireGuard
+config file or \fB\-\-air\-gap\fR (default namespace: \fBvpn\fR).
+.TP
+.B down [\fInetns_name\fR]
+Stop the in-bunker DNS forwarder, remove the WireGuard interface, clean up
+\fI/etc/netns/<name>\fR, and delete the network namespace (default: \fBvpn\fR).
+.TP
+.B reconnect [\fIalias_or_netns\fR]
+Perform L3 zero-downtime tunnel recovery: re-resolve the WireGuard peer endpoint on the
+host network and refresh the tunnel and DNS forwarder without closing running applications.
+.TP
+.B import \fIfile.conf|file.env\fR [\fB\-o\fR|\fB\-\-out\fR \fIpath\fR]
+Inspect a standard WireGuard \fB.conf\fR or BunkerDesk \fB.env\fR profile (redacting private
+keys and stripping IPv6) and optionally write the converted format with \fB0600\fR mode.
+.SS Execution & Process Control
+.TP
+.B exec [\fIOPTIONS\fR] [\fB\-\-\fR] \fIcommand\fR [\fIargs...\fR]
+Launch an application inside an isolated bunker namespace (see \fBEXEC ISOLATION OPTIONS\fR).
+.TP
+.B stop [\fInetns\fR] [\fB\-\-netns\fR \fIname\fR] [\fB\-\-pid\fR \fIPID\fR]
+Freeze (\fBSIGSTOP\fR) a specific PID or all processes inside a bunker namespace.
+.TP
+.B resume [\fInetns\fR] [\fB\-\-netns\fR \fIname\fR] [\fB\-\-pid\fR \fIPID\fR]
+Resume (\fBSIGCONT\fR) a frozen PID or all frozen processes inside a bunker namespace.
+.TP
+.B kill [\fInetns\fR] [\fB\-\-netns\fR \fIname\fR] [\fB\-\-pid\fR \fIPID\fR]
+Immediately terminate (\fBSIGKILL\fR) a specific PID or all processes inside a bunker.
+.SS System & Pro Edition
+.TP
+.B ui \fBshow\fR|\fBquit\fR
+Focus/restore or cleanly exit a running per-user
+.BR bunker\-ui (1)
+instance.
+.TP
+.B storage [\fBstatus\fR [\fB\-\-json\fR] | \fBset\fR \fBmachine\-bound\fR|\fBportable\fR]
+Inspect or switch the ChaCha20 encryption key strategy for \fIsessions.json\fR (\fB0600\fR): \fBMachine\-Bound\fR (derived from \fI/etc/machine-id\fR and UID) or \fBPortable Keyfile\fR (random 32-byte key in \fI~/.local/state/bunkerdesk/.vault.key\fR, \fB0600\fR).
+.TP
+.B setup
+One-time host setup installing \fI/etc/sudoers.d/zz-bunkerdesk\fR (\fB0440\fR, validated via
+\fBvisudo \-cf\fR) on FHS Linux distributions (run as \fBsudo bunker setup\fR), or printing
+the declarative NixOS module configuration.
+.TP
+.B top [\fB\-\-interval\fR \fIsecs\fR]
+\fI(Pro Edition)\fR Live auto-refreshing ANSI terminal monitor displaying active bunkers,
+tunnel health, locale-aware local timestamps, and running process trees (default: \fB2\fR s).
+.TP
+.B license [\fBstatus\fR | \fBactivate\fR \fIpath.lic\fR]
+\fI(Pro Edition)\fR Verify the active 100% offline Ed25519 Pro license (valid for up to 3
+devices per key under EULA v2.4; expiration checked against strict \fBUTC YYYY\-MM\-DD\fR)
+or install a new \fB.lic\fR key into \fI~/.config/bunkerdesk/pro.lic\fR (\fB0600\fR).
+.SH EXEC ISOLATION OPTIONS
+.TP
+.B \-n, \-\-netns \fIname\fR
+Target bunker namespace (default: \fBvpn\fR).
+.TP
+.B \-\-host\-profile
+Disable per-bunker XDG and browser profile redirection so messengers, torrent clients,
+email clients, and desktop wallets use existing host data while retaining network,
+sterile D-Bus, and web-link containment.
+.TP
+.B \-\-no\-dbus
+Block D-Bus hermetically (\fIunix:path=/dev/null\fR) without spawning a per-bunker
+\fBdbus-daemon\fR.
+.TP
+.B \-\-minimal\-env
+Pass only minimal CLI/service variables (\fBPATH\fR, \fBTERM\fR, \fBLANG\fR, \fBTZ\fR,
+TLS certificate paths) without desktop display/audio variables; implies blocked D-Bus.
+.TP
+.B \-\-share\-dbus
+Opt in to sharing the host \fBDBUS_SESSION_BUS_ADDRESS\fR inside the bunker.
+.TP
+.B \-\-compat\-snap
+Enable Canonical Snap / AppArmor confinement adaptations (auto-detected when \fIcommand\fR
+resolves to a Snap binary; stores Firefox-family profiles under
+\fI~/snap/<pkg>/common/bunkerdesk\-<netns>\fR).
+.TP
+.B \-e, \-\-env \fIKEY[=VAL]\fR
+Inject an environment variable (or import \fIKEY\fR from the caller) via a consumed
+ephemeral \fB0600\fR file so secrets never appear in \fI/proc/<pid>/cmdline\fR.
+.TP
+.B \-\-env\-file \fIpath\fR
+Load \fIKEY=VALUE\fR pairs securely from \fIpath\fR without command-line exposure.
+.TP
+.B \-\-warn\-offline
+Print an amber warning banner to \fIstderr\fR if the target VPN bunker is degraded/offline.
+.TP
+.B \-\-
+End \fBbunker exec\fR option parsing and pass all remaining flags verbatim to \fIcommand\fR.
+.SH ENVIRONMENT
+.TP
+.B BUNKERDESK_LICENSE_FILE
+Explicit path override for the offline Pro \fB.lic\fR key (checked before
+\fI~/.config/bunkerdesk/pro.lic\fR and \fI/etc/bunkerdesk/pro.lic\fR).
+.TP
+.B BUNKERDESK_BROWSER
+Browser binary name or path launched inside the bunker when a sandboxed application
+opens an \fBhttp://\fR or \fBhttps://\fR link.
+.TP
+.B BUNKER_SOCKET
+Override the \fBbunkerd\fR Unix domain socket path (default: \fI/run/bunkerdesk/daemon.sock\fR).
+.TP
+.B BUNKER_UI_SOCKET
+Override the per-user \fBbunker-ui\fR control socket path (default:
+\fI$XDG_RUNTIME_DIR/bunkerdesk-ui.sock\fR, or \fI/tmp/bunkerdesk\-<uid>/bunkerdesk\-ui.sock\fR fallback).
+.TP
+.B LC_ALL, LC_TIME, LANG, TZ
+Control locale date/time formatting and local timezone offset for timestamps displayed
+in \fBbunker top\fR and \fBbunker license\fR.
+.SH FILES
+.TP
+.I /etc/sudoers.d/zz-bunkerdesk
+Passwordless gateway rule (\fB0440\fR) installed by \fBsudo bunker setup\fR or \fBinstall.sh\fR.
+.TP
+.I /etc/bunkerdesk/gateway-ready
+World-readable readiness marker (\fB0644\fR) indicating active gateway configuration.
+.TP
+.I ~/.config/bunkerdesk/
+User configuration directory (\fB0700\fR) containing \fIpro.lic\fR (\fB0600\fR).
+.TP
+.I ~/.local/state/bunkerdesk/
+Encrypted runtime state directory (\fB0700\fR) containing \fIsessions.json\fR (\fB0600\fR),
+optional \fI.vault.key\fR (\fB0600\fR, \fBPortable Keyfile\fR mode), and \fIui_eval.json\fR (\fB0600\fR).
+.TP
+.I ~/.local/share/bunkerdesk/env/<bunker>/
+Per-bunker isolated application profiles (\fB0700\fR: \fIconfig/\fR, \fIdata/\fR,
+\fIcache/\fR, \fIfirefox-profile/\fR).
+.SH BACKUPS
+Back up \fI~/.config/bunkerdesk/\fR, \fI~/.local/state/bunkerdesk/\fR (run \fBbunker storage set portable\fR before host migration so \fI.vault.key\fR is included),
+and \fI~/.local/share/bunkerdesk/env/\fR while excluding volatile browser/app caches:
+.PP
+.nf
+# restic (\-\-exclude\-file):
+\&.local/share/bunkerdesk/env/*/cache
+\&.local/share/bunkerdesk/env/*/cache/**
+
+# borg (\-\-exclude\-from):
+sh:**/.local/share/bunkerdesk/env/*/cache
+sh:**/.local/share/bunkerdesk/env/*/cache/**
+.fi
+.SH EXAMPLES
+.nf
+bunker doctor
+bunker new vault \-\-air\-gap
+bunker new work \-\-config ./mullvad\-se.conf
+bunker exec \-\-netns work curl \-fsS https://ifconfig.me
+bunker exec \-n work \-\-host\-profile \-\- transmission\-gtk
+bunker exec \-n vault \-\-no\-dbus \-\-minimal\-env \-\- python3 \-m http.server 8080
+.fi
+.SH SEE ALSO
+.BR bunkerd (8),
+.BR bunker\-ui (1),
+.BR ip\-netns (8),
+.BR wg (8)

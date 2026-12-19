@@ -1,0 +1,8 @@
+target/
+.cargo/
+*.sock
+*.log
+*.tmp
+*.bak.*
+.env
+*.key
