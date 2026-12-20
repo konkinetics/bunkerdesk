@@ -4,6 +4,13 @@ All notable changes to **BunkerDesk** are documented here ([Keep a Changelog](ht
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-20
+
+### Fixed
+- **NixOS 26.11 `edition = "pro"` Evaluation (`nix/pro-bin.nix`, `nix/module.nix`):** Renamed the optional local archive override parameter from `src` to `localTarball` to avoid colliding with the removed `pkgs.src` alias in `nixpkgs` 26.11.
+- **NixOS Native File Dialogs (`nix/`, `packaging/tarball-default.nix`, `shell.nix`):** Added `dbus` (`libdbus-1.so.3`, `AFL-2.1`) to the `bunker-ui` runtime library path so `rfd` reaches `xdg-desktop-portal` natively on KDE Plasma and GNOME.
+- **Minimal Desktop Docs & Pro Archive (`docs/INSTALL.md`, `DEPENDENCIES.md`):** Documented the `zenity` fallback for file pickers on minimal X11 sessions (`XFCE`, `MATE`, `i3`) and included `SECURITY.md` in Pro release archives.
+
 ## [1.1.0] - 2026-12-19
 
 ### Added

@@ -1,6 +1,6 @@
 # Installing BunkerDesk
 
-**Version:** `v1.1.0`  
+**Version:** `v1.1.1`  
 **Audience:** Linux desktop users and system administrators
 
 This guide covers installing, verifying, upgrading, and uninstalling BunkerDesk on declarative **NixOS** systems as well as standard FHS Linux distributions running **systemd** (Debian, Ubuntu, Linux Mint, Fedora, RHEL/Rocky/AlmaLinux, Arch Linux) or **runit** (Void Linux on `glibc`).
@@ -9,7 +9,7 @@ This guide covers installing, verifying, upgrading, and uninstalling BunkerDesk 
 
 ## Table of Contents
 
-1. [Platform Support Matrix (`v1.1.0`)](#1-platform-support-matrix-v110)
+1. [Platform Support Matrix (`v1.1.1`)](#1-platform-support-matrix-v111)
 2. [System Prerequisites](#2-system-prerequisites)
 3. [Method A: Pre-Built Release Archive (`install.sh`)](#3-method-a-pre-built-release-archive-installsh)
 4. [Method B: Building Open Core from Source (`cargo build --release`)](#4-method-b-building-open-core-from-source-cargo-build---release)
@@ -19,9 +19,9 @@ This guide covers installing, verifying, upgrading, and uninstalling BunkerDesk 
 
 ---
 
-## 1. Platform Support Matrix (`v1.1.0`)
+## 1. Platform Support Matrix (`v1.1.1`)
 
-| Platform | Distribution Method | Status (`v1.1.0`) |
+| Platform | Distribution Method | Status (`v1.1.1`) |
 | :--- | :--- | :--- |
 | **NixOS (`26.05+`)** | Declarative `flake.nix` & `services.bunkerdesk` module | **Primary production-tested platform** |
 | **Standard systemd Linux** (Debian, Ubuntu, Mint, Fedora, RHEL, Arch) | Universal `.tar.gz` release archive + `packaging/install.sh` | **Early-access / community installer** (backed by standard kernel `netns` + `systemd`) |
@@ -153,7 +153,7 @@ Running `sudo ./install.sh` performs an idempotent system installation on standa
 ```nix
 { config, pkgs, ... }:
 let
-  bunkerdesk = builtins.fetchTarball "https://github.com/konkinetics/bunkerdesk/archive/refs/tags/v1.1.0.tar.gz";
+  bunkerdesk = builtins.fetchTarball "https://github.com/konkinetics/bunkerdesk/archive/refs/tags/v1.1.1.tar.gz";
 in
 {
   imports = [ "${bunkerdesk}/nix/module.nix" ];
@@ -173,7 +173,7 @@ in
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    bunkerdesk.url = "github:konkinetics/bunkerdesk/v1.1.0";
+    bunkerdesk.url = "github:konkinetics/bunkerdesk/v1.1.1";
   };
   outputs = { self, nixpkgs, bunkerdesk, ... }: {
     nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
@@ -204,7 +204,7 @@ Run `sudo nixos-rebuild switch` (or `--flake .#myhost`), log out and back in onc
 ### Pro Edition, Offline Tarballs & License Keys on NixOS
 
 * **One-Line Pro Bundle (`edition = "pro"`):** Fetches the official SHA-256-pinned release archive, patches NixOS ELF interpreter and X11/Wayland/OpenGL `RUNPATH`, enables silent tray autostart (`autostartUi = true` by default), and runs in unlimited **Sublime-style Evaluation Mode** (`[ UNREGISTERED ]`) until a purchased `.lic` key is activated under `EULA v2.4`.
-* **Offline / Air-Gapped NixOS Hosts:** Pass a local archive path via `proTarball = /etc/nixos/dist/bunkerdesk-pro-1.1.0-x86_64-linux.tar.gz;`.
+* **Offline / Air-Gapped NixOS Hosts:** Pass a local archive path via `proTarball = /etc/nixos/dist/bunkerdesk-pro-1.1.1-x86_64-linux.tar.gz;`.
 * **License Activation:** Run `bunker license activate ~/Downloads/KDS-2026-0001.lic` (`~/.config/bunkerdesk/pro.lic`, `0600`) or set `services.bunkerdesk.licenseFile = "/etc/nixos/secrets/pro.lic";` (paths inside `/nix/store` are rejected to protect secret keys).
 
 ---
@@ -268,6 +268,7 @@ Expected result: `bunker doctor` reports **5/5 checks passed** (`[1/5]` host too
 | **Check `[5/5]` is yellow (secret permission warnings)** | `sessions.json`, `.vault.key`, `pro.lic`, or `env/` directories are readable by group/others. | Run `bunker doctor --fix` to restore strict `0700`/`0600` permissions automatically. |
 | **Tray icon does not appear on GNOME** | Stock GNOME hides `StatusNotifierItem` tray icons unless an indicator extension is enabled. | Enable **AppIndicator and KStatusNotifierItem Support**, or open the dashboard anytime via `bunker ui show`. |
 | **`bunker-ui` fails on X11 with `Library libxkbcommon-x11.so could not be loaded`** | Wayland-default or minimal desktop installs omit the X11 XKB extension library. | Install `libxkbcommon-x11-0` (Debian/Ubuntu/Mint) or `libxkbcommon-x11` (Fedora/RHEL/Arch/Void). |
+| **`Import Config (.conf/.env)` or `.lic` file dialog does not open on minimal desktops (`XFCE`, `MATE`, `i3`)** | Recent `xdg-desktop-portal` builds require an active `graphical-session.target`, and the `zenity` fallback utility is absent on minimal installs. | Install `zenity` (`sudo dnf install -y zenity`, `sudo apt install -y zenity`, or `sudo pacman -S zenity`); works immediately without restarting services. |
 
 ### Next Steps & Support
 

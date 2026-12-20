@@ -1,6 +1,6 @@
 # BunkerDesk User Guide
 
-**Version:** `v1.1.0`  
+**Version:** `v1.1.1`  
 **Audience:** Linux desktop users, privacy engineers, and system administrators
 
 BunkerDesk isolates desktop applications, CLI tools, and background system services inside dedicated Linux kernel network namespaces (`netns`) backed by WireGuard VPN tunnels or autonomous offline Air-Gap sandboxes. Because isolation is enforced by kernel topology rather than user-space firewall rules, a dropped VPN tunnel leaves processes inside that namespace with **no route to your physical network card** — eliminating host IP, IPv6, and DNS leaks by construction.

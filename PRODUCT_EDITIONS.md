@@ -4,8 +4,8 @@
 
 BunkerDesk operates natively across major Linux ecosystems while preserving a strict Zero-Trust privilege separation boundary:
 
-0. **NixOS (`26.05+`, declarative `flake.nix` & `services.bunkerdesk` module):** Primary production-tested platform in `v1.1.0` (`security.sudo.extraRules`, `systemd.tmpfiles`, and `systemd.services`).
-1. **Standard systemd Linux (`packaging/install.sh` universal `.tar.gz` for Debian, Ubuntu, Mint, Fedora, RHEL, Arch):** Included in `v1.1.0` as an early-access / community installer backed by standard Linux kernel `netns` + `systemd` units, `/etc/sudoers.d/zz-bunkerdesk` (`visudo -cf`), and `--compat-snap` adaptations for Ubuntu Snap confinement.
+0. **NixOS (`26.05+`, declarative `flake.nix` & `services.bunkerdesk` module):** Primary production-tested platform in `v1.1.x` (`security.sudo.extraRules`, `systemd.tmpfiles`, and `systemd.services`).
+1. **Standard systemd Linux (`packaging/install.sh` universal `.tar.gz` for Debian, Ubuntu, Mint, Fedora, RHEL, Arch):** Included in `v1.1.x` as an early-access / community installer backed by standard Linux kernel `netns` + `systemd` units, `/etc/sudoers.d/zz-bunkerdesk` (`visudo -cf`), and `--compat-snap` adaptations for Ubuntu Snap confinement.
 2. **Native Distribution Packages (`.deb`, `.rpm`, `AUR` `PKGBUILD`):** Planned for **`v1.2.0`** with clean-VM QA across Debian/Ubuntu/Mint, Fedora/RHEL/AlmaLinux, and Arch Linux (split into a headless `bunkerdesk` base package with zero GUI dependencies and a `bunkerdesk-ui` desktop add-on).
 
 ### One-Time Onboarding Principle
@@ -51,7 +51,7 @@ BunkerDesk follows a hybrid **MIT Open Core + Proprietary Pro** model (`LICENSE`
 | **UI Header & Title** | N/A (CLI only) | Amber `[ UNREGISTERED ]` badge & title suffix | Green `[ PRO ]` badge with licensee & key ID |
 | **Evaluation Reminders** | None | Polite dialog on every 10th GUI open | **None** |
 | **Included Components** | `bunkerd`, `bunker-ipc`, `bunker-store`, `bunker` | Full suite + `bunker-ui`, `bunker top`, `bunker license` | Full suite + `bunker-ui`, `bunker top`, `bunker license` |
-| **Isolation Modes (`v1.1.0`)** | **WireGuard** & **Air-Gap (`lo`-only)** | **WireGuard** & **Air-Gap (`lo`-only)** | **WireGuard** & **Air-Gap (`lo`-only)** |
+| **Isolation Modes (`v1.1.x`)** | **WireGuard** & **Air-Gap (`lo`-only)** | **WireGuard** & **Air-Gap (`lo`-only)** | **WireGuard** & **Air-Gap (`lo`-only)** |
 | **IPv6 Stack Policy** | **Strict IPv4-only** (leak prevention) | **Strict IPv4-only** (leak prevention) | **Strict IPv4-only** (leak prevention) |
 | **Configuration Storage** | ChaCha20 `SessionStore` + `bunker storage` CLI | ChaCha20 `SessionStore` + `MRU-4` app shortcuts | ChaCha20 `SessionStore` + `MRU-4` app shortcuts |
 | **Source Audit Rights** | Public Open Core repository | Public Open Core repository | Controlled B2B Pro source audit under NDA ($\ge 10$ keys) |
@@ -60,7 +60,7 @@ BunkerDesk follows a hybrid **MIT Open Core + Proprietary Pro** model (`LICENSE`
 
 ## 3. Release Roadmap (`KDS-02`: `v1.1.0` → `v2.0.0`)
 
-* **`v1.1.0` (Current Release):** Per-application WireGuard & Air-Gap (`lo`-only) kernel namespaces, sterile per-bunker D-Bus & automatic RAM web-link containment (`xdg-open`/`gio`/`exo-open` shims), ChaCha20-encrypted `bunker-store` (`Machine-Bound` / `Portable Keyfile`, `MRU-4` app history, system bunker notes), `/proc` process tree & `SIGSTOP`/`SIGCONT`/`SIGKILL` control, 3-tier tunnel resilience (L1 fail-closed kill-switch, L2 `6×3s` fast stabilization & backoff self-healing, L3 `bunker reconnect`), `bunkerd` capability de-escalation, `bunker doctor` 5-point readiness check, English-only `bunker-ui` with per-bunker `Start ▾` menus and `Shortcut Properties`, and offline `Ed25519` Pro licensing.
+* **`v1.1.1` (Current Release):** Per-application WireGuard & Air-Gap (`lo`-only) kernel namespaces, sterile per-bunker D-Bus & automatic RAM web-link containment (`xdg-open`/`gio`/`exo-open` shims), ChaCha20-encrypted `bunker-store` (`Machine-Bound` / `Portable Keyfile`, `MRU-4` app history, system bunker notes), `/proc` process tree & `SIGSTOP`/`SIGCONT`/`SIGKILL` control, 3-tier tunnel resilience (L1 fail-closed kill-switch, L2 `6×3s` fast stabilization & backoff self-healing, L3 `bunker reconnect`), `bunkerd` capability de-escalation, `bunker doctor` 5-point readiness check, English-only `bunker-ui` with per-bunker `Start ▾` menus and `Shortcut Properties`, and offline `Ed25519` Pro licensing.
 * **`v1.2.0` (Planned — Desktop Ergonomics & Native Distribution Packages):**
   * Unified **Object -> Action** bunker detail card in `bunker-ui` (replacing any dual simple/expert UI split) with a collapsible process tree and classic top menu bar.
   * Managed OS application menu launchers with shield badges (`X-BunkerDesk-Managed=true`, stripping `DBusActivatable=true` to block GNOME/KDE host-bus escapes).

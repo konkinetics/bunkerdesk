@@ -11,10 +11,11 @@
   libxcursor,
   libxi,
   libxrandr,
-  version ? "1.1.0",
-  src ? null,
+  dbus,
+  version ? "1.1.1",
+  localTarball ? null,
   url ? "https://github.com/konkinetics/bunkerdesk/releases/download/v${version}/bunkerdesk-pro-${version}-x86_64-linux.tar.gz",
-  sha256 ? "5f5ff2e2f0719f43fedd3922c8fdca22f883b660e09b569bc1dccfed1ca5b3e5",
+  sha256 ? "3761dfb9065d364582256ad9332af898ee0d5a608ec87f318fb513e5bbb5dc51",
 }:
 
 let
@@ -29,6 +30,7 @@ let
     libxcursor
     libxi
     libxrandr
+    (lib.getLib dbus)
   ];
 in
 stdenvNoCC.mkDerivation {
@@ -36,8 +38,8 @@ stdenvNoCC.mkDerivation {
   inherit version;
 
   src =
-    if src != null then
-      src
+    if localTarball != null then
+      localTarball
     else
       fetchurl {
         inherit url sha256;
@@ -65,6 +67,12 @@ stdenvNoCC.mkDerivation {
     fi
     if [ -f CHANGELOG.md ]; then
       install -Dm644 CHANGELOG.md "$out/share/doc/bunkerdesk/CHANGELOG.md"
+    fi
+    if [ -f CONTRIBUTING.md ]; then
+      install -Dm644 CONTRIBUTING.md "$out/share/doc/bunkerdesk/CONTRIBUTING.md"
+    fi
+    if [ -f SECURITY.md ]; then
+      install -Dm644 SECURITY.md "$out/share/doc/bunkerdesk/SECURITY.md"
     fi
     install -Dm644 docs/INSTALL.md "$out/share/doc/bunkerdesk/INSTALL.md"
     install -Dm644 docs/USER_GUIDE.md "$out/share/doc/bunkerdesk/USER_GUIDE.md"

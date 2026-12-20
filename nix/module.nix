@@ -60,7 +60,7 @@ in
       default =
         if cfg.edition == "pro" then
           pkgs.callPackage ./pro-bin.nix (
-            lib.optionalAttrs (cfg.proTarball != null) { src = cfg.proTarball; }
+            lib.optionalAttrs (cfg.proTarball != null) { localTarball = cfg.proTarball; }
             // lib.optionalAttrs (cfg.proSha256 != null) { sha256 = cfg.proSha256; }
           )
         else

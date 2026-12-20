@@ -124,7 +124,7 @@ These components are **not linked into Rust binaries**. CLI tools are spawned as
 | :--- | :--- | :--- | :--- | :--- |
 | `iproute2` (`ip`) | Host OS CLI | `GPL-2.0-only` | $\ge 5.10$ | Pinned to host OS package stream ("Pin Until End-of-Life"). Standardized `netns` / `link` flags; patched via host OS security channels. |
 | `wireguard-tools` (`wg`) | Host OS CLI | `GPL-2.0-only` | $\ge 1.0.20200827$ | Pinned to host OS package stream ("Pin Until End-of-Life"). Kernel in-tree configuration via stdin; patched via host OS security channels. |
-| `libGL`, `libxkbcommon` (`libxkbcommon-x11` on X11), `wayland`, `libX11`, `libXcursor`, `libXi`, `libXrandr` | Host Shared Libraries | `MIT` / `BSD` / `X11` | Modern Linux Desktop | Windowing and OpenGL rendering backends required by `eframe` (`glow`). Managed by host distribution / `shell.nix`. |
+| `libGL`, `libxkbcommon` (`libxkbcommon-x11` on X11), `wayland`, `libX11`, `libXcursor`, `libXi`, `libXrandr`, `libdbus-1` | Host Shared Libraries | `MIT` / `BSD` / `X11` / `AFL-2.1` | Modern Linux Desktop | Windowing and OpenGL rendering backends required by `eframe` (`glow`) and `rfd` desktop file portals. Managed by host distribution / `shell.nix`. |
 
 ---
 

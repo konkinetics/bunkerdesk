@@ -1,9 +1,9 @@
 # BunkerDesk 🛡️
 
-> **Release Status (`v1.1.0`):** Production-tested on **NixOS (`26.05+`)** (`flake.nix` & `services.bunkerdesk`); first-class `edition = "pro"` & 1-line `confinedServices` on NixOS, plus universal `packaging/install.sh` `.tar.gz` installer for `systemd` and `runit` (Void Linux) distributions (native `.deb`, `.rpm`, and `AUR` packages planned in `v1.2.0`).  
+> **Release Status (`v1.1.1`):** Production-tested on **NixOS (`26.05+`)** (`flake.nix` & `services.bunkerdesk`); first-class `edition = "pro"` & 1-line `confinedServices` on NixOS, plus universal `packaging/install.sh` `.tar.gz` installer for `systemd` and `runit` (Void Linux) distributions (native `.deb`, `.rpm`, and `AUR` packages planned in `v1.2.0`).  
 > **Contact & Support:** SimpleX Chat (`https://smp19.simplex.im/a#Hv2HC6VISDuXDXDPRLkbC_BUjXoR8RlTkrimE9lfFdA`) · Email (`konkinetics@proton.me`) · GitHub (`https://github.com/konkinetics`)
 
-**BunkerDesk** (`v1.1.0`) is a zero-compromise topological network isolation system (Zero-Trust VPN & Air-Gap Sandboxing) for Linux.
+**BunkerDesk** (`v1.1.1`) is a zero-compromise topological network isolation system (Zero-Trust VPN & Air-Gap Sandboxing) for Linux.
 It strictly separates privileged kernel network orchestration (`netns`, WireGuard, `/proc` namespace-inode inspection) from unprivileged user-space applications, eliminating IP/DNS leaks with minimal attack surface.
 
 ## Why Kernel Network Namespaces?
@@ -81,7 +81,7 @@ BunkerDesk uses a hybrid **MIT Open Core + Proprietary Pro** model:
 * **Contributing & Issue Policy:** [`CONTRIBUTING.md`](CONTRIBUTING.md) (*Open Source, Closed PRs* Zero-Trust policy; bug reports and distro feedback welcome via GitHub Issues)
 
 ## Roadmap (`v1.1.0` → `v2.0.0`)
-* **`v1.1.0` (Current):** Topological WireGuard & Air-Gap (`lo`-only) namespaces, sterile per-bunker D-Bus & RAM web-link containment, ChaCha20-encrypted `bunker-store`, 3-tier tunnel resilience, `/proc` process tree control, `bunker doctor`, offline `Ed25519` Pro licensing, and `bunker-ui` with per-bunker `Start ▾` menus.
+* **`v1.1.1` (Current):** Topological WireGuard & Air-Gap (`lo`-only) namespaces, sterile per-bunker D-Bus & RAM web-link containment, ChaCha20-encrypted `bunker-store`, 3-tier tunnel resilience, `/proc` process tree control, `bunker doctor`, offline `Ed25519` Pro licensing, and `bunker-ui` with per-bunker `Start ▾` menus.
 * **`v1.2.0` (Planned — Desktop Ergonomics & Native Packages):** Unified Object -> Action bunker detail card, managed `.desktop` OS menu launchers (`X-BunkerDesk-Managed=true`), `[System]` badge for external namespaces, `bunker rm` CLI profile removal, graceful `SIGTERM` before `SIGKILL`, RAM-only tunnel event ring buffer (`bunker events`), and native `.deb`, `.rpm`, and Arch `AUR` packages (split into headless `bunkerdesk` and desktop `bunkerdesk-ui`).
 * **`v1.3.0` (Planned — Guarded Sandbox for AI Agents & Development):** Linux kernel **Landlock LSM** single-folder filesystem jail (`bunker exec --jail <dir>`), in-bunker DNS + dynamic `nftables` domain allow-list, and direct no-VPN **`BunkerMode::Clearnet`** marked with a high-contrast **`DIRECT / REAL IP`** indicator for zero-config local isolation without requiring a VPN config.
 * **`v2.0.0` (Planned Major — Dynamic Primary Desktop Session Bunker):** Runs the entire graphical desktop session inside managed `netns: desktop` under always-on VPN (with live *Clearnet Sandbox* $\leftrightarrow$ *Shield Active* switching without closing open apps), paired with dedicated **`BunkerMode::Clearnet`** (**`DIRECT / REAL IP`**) bypass bunkers for online banking and strict anti-VPN services.

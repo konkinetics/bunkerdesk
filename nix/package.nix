@@ -6,7 +6,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "bunkerdesk";
-  version = "1.1.0";
+  version = "1.1.1";
 
   src = lib.cleanSourceWith {
     src = ../.;
