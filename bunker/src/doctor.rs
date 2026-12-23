@@ -1,21 +1,25 @@
 //! First-run readiness diagnostics (`bunker doctor [--fix]`).
 //!
-//! Evaluates 5 host prerequisites in a clean, non-failing report:
+//! Evaluates 6 host prerequisites in a clean, non-failing report:
 //! 1. Host network tools (`ip`, `wg`, `sysctl`)
 //! 2. `bunkerdesk` service group & active session membership
 //! 3. Daemon Unix socket & `bunkerd` live `Ping`/`Pong` health
 //! 4. Passwordless execution gateway (`bunker exec`)
 //! 5. Secret & license storage permissions (`0600`/`0700`)
+//! 6. Host NSS/DNS IPC socket isolation
 
 use crate::adapters::ipc_client::query_daemon;
-use crate::adapters::netns_exec::is_gateway_configured;
+use crate::adapters::netns_exec::{
+    detect_active_bunker_netns, detect_live_host_dns_sockets, is_gateway_configured,
+    is_in_host_netns,
+};
 use anyhow::Result;
 use bunker_ipc::{IpcRequest, IpcResponse, DEFAULT_SOCKET_PATH};
 use bunker_store::{audit_secret_permissions, fix_secret_permissions};
 use std::ffi::{CStr, OsStr};
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const STANDARD_TOOL_DIRS: &[&str] = &[
     "/run/current-system/sw/bin",
@@ -69,11 +73,11 @@ pub(crate) fn check_host_tools_with(
 
 fn format_host_tools_report(check: &HostToolsCheck) -> String {
     if check.missing.is_empty() {
-        "🟢 [1/5] Host tools (ip, wg, sysctl) are installed and executable.".to_string()
+        "🟢 [1/6] Host tools (ip, wg, sysctl) are installed and executable.".to_string()
     } else {
         format!(
             concat!(
-                "🔴 [1/5] Missing required host tool(s): {}.\n",
+                "🔴 [1/6] Missing required host tool(s): {}.\n",
                 "   💡 Install them for your distribution:\n",
                 "      • Debian/Ubuntu: sudo apt install iproute2 wireguard-tools procps\n",
                 "      • Fedora/RHEL:   sudo dnf install iproute wireguard-tools procps-ng\n",
@@ -124,25 +128,25 @@ pub(crate) fn classify_group_membership(
 fn format_group_report(state: &GroupCheckState) -> String {
     match state {
         GroupCheckState::Active { gid } => format!(
-            "🟢 [2/5] Group 'bunkerdesk' (GID {}) is active in your current session.",
+            "🟢 [2/6] Group 'bunkerdesk' (GID {}) is active in your current session.",
             gid
         ),
         GroupCheckState::PendingRelogin { user } => format!(
             concat!(
-                "🟡 [2/5] User '{}' is added to group 'bunkerdesk', but your current login session has not reloaded groups yet.\n",
+                "🟡 [2/6] User '{}' is added to group 'bunkerdesk', but your current login session has not reloaded groups yet.\n",
                 "   💡 Log out of your desktop session and log back in (or run 'newgrp bunkerdesk' in this shell).",
             ),
             user
         ),
         GroupCheckState::NotMember { user } => format!(
             concat!(
-                "🟡 [2/5] User '{}' is not a member of group 'bunkerdesk'.\n",
+                "🟡 [2/6] User '{}' is not a member of group 'bunkerdesk'.\n",
                 "   💡 Run: sudo usermod -aG bunkerdesk {} (then log out and log back in).",
             ),
             user, user
         ),
         GroupCheckState::GroupAbsent => {
-            "ℹ️  [2/5] Dedicated 'bunkerdesk' group not present (using fallback socket group mode)."
+            "ℹ️  [2/6] Dedicated 'bunkerdesk' group not present (using fallback socket group mode)."
                 .to_string()
         }
     }
@@ -246,20 +250,20 @@ where
             let ft = meta.file_type();
             if ft.is_symlink() {
                 return format!(
-                    "🔴 [3/5] Daemon socket {} is a symbolic link (security violation).",
+                    "🔴 [3/6] Daemon socket {} is a symbolic link (security violation).",
                     socket_path.display()
                 );
             }
             if !ft.is_socket() {
                 return format!(
-                    "🔴 [3/5] Daemon socket path {} is not a Unix domain socket.",
+                    "🔴 [3/6] Daemon socket path {} is not a Unix domain socket.",
                     socket_path.display()
                 );
             }
             let mode = meta.permissions().mode() & 0o777;
             if mode != 0o660 {
                 return format!(
-                    "🟡 [3/5] Daemon socket {} has mode {:04o} (expected 0660).",
+                    "🟡 [3/6] Daemon socket {} has mode {:04o} (expected 0660).",
                     socket_path.display(),
                     mode
                 );
@@ -267,24 +271,24 @@ where
 
             match ping_fn(socket_path) {
                 Ok(IpcResponse::Pong) => format!(
-                    "🟢 [3/5] Daemon socket {} (0660) is healthy and bunkerd responded PONG.",
+                    "🟢 [3/6] Daemon socket {} (0660) is healthy and bunkerd responded PONG.",
                     socket_path.display()
                 ),
                 Ok(other) => format!(
-                    "🟡 [3/5] Daemon socket {} responded unexpectedly: {:?}",
+                    "🟡 [3/6] Daemon socket {} responded unexpectedly: {:?}",
                     socket_path.display(),
                     other
                 ),
                 Err(err) if is_permission_denied_error(&err) => format!(
                     concat!(
-                        "🟡 [3/5] Cannot connect to daemon socket {}: permission denied for current session.\n",
-                        "   💡 See Check [2/5]: log out and log back in (or run 'newgrp bunkerdesk') to activate group 'bunkerdesk'.",
+                        "🟡 [3/6] Cannot connect to daemon socket {}: permission denied for current session.\n",
+                        "   💡 See Check [2/6]: log out and log back in (or run 'newgrp bunkerdesk') to activate group 'bunkerdesk'.",
                     ),
                     socket_path.display()
                 ),
                 Err(err) => format!(
                     concat!(
-                        "🔴 [3/5] Daemon socket {} exists, but bunkerd did not respond ({:#}).\n",
+                        "🔴 [3/6] Daemon socket {} exists, but bunkerd did not respond ({:#}).\n",
                         "   💡 Run: sudo systemctl restart bunkerd.service",
                     ),
                     socket_path.display(),
@@ -299,21 +303,21 @@ where
                 .unwrap_or_else(|| "/run/bunkerdesk".to_string());
             format!(
                 concat!(
-                    "🟡 [3/5] Cannot traverse {} (mode 0750): permission denied for current session.\n",
-                    "   💡 See Check [2/5]: log out and log back in (or run 'newgrp bunkerdesk') to activate group 'bunkerdesk'.",
+                    "🟡 [3/6] Cannot traverse {} (mode 0750): permission denied for current session.\n",
+                    "   💡 See Check [2/6]: log out and log back in (or run 'newgrp bunkerdesk') to activate group 'bunkerdesk'.",
                 ),
                 parent
             )
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => format!(
             concat!(
-                "🔴 [3/5] Daemon socket {} does not exist (bunkerd is not running).\n",
+                "🔴 [3/6] Daemon socket {} does not exist (bunkerd is not running).\n",
                 "   💡 Run: sudo systemctl enable --now bunkerd.service",
             ),
             socket_path.display()
         ),
         Err(err) => format!(
-            "🔴 [3/5] Failed to inspect daemon socket {}: {}",
+            "🔴 [3/6] Failed to inspect daemon socket {}: {}",
             socket_path.display(),
             err
         ),
@@ -322,19 +326,62 @@ where
 
 fn format_gateway_report(configured: bool, is_nixos: bool) -> String {
     if configured {
-        "🟢 [4/5] Passwordless execution gateway ('bunker exec') is configured.".to_string()
+        "🟢 [4/6] Passwordless execution gateway ('bunker exec') is configured.".to_string()
     } else if is_nixos {
         concat!(
-            "🟡 [4/5] Passwordless execution gateway is not configured yet.\n",
+            "🟡 [4/6] Passwordless execution gateway is not configured yet.\n",
             "   💡 Enable the declarative NixOS module: services.bunkerdesk.enable = true;",
         )
         .to_string()
     } else {
         concat!(
-            "🟡 [4/5] Passwordless execution gateway is not configured yet.\n",
+            "🟡 [4/6] Passwordless execution gateway is not configured yet.\n",
             "   💡 Run: sudo bunker setup",
         )
         .to_string()
+    }
+}
+
+pub(crate) fn format_dns_socket_isolation_report(
+    in_host_netns: bool,
+    active_bunker: Option<&str>,
+    live_sockets: &[PathBuf],
+) -> String {
+    let list: Vec<String> = live_sockets
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    let in_bunker = !in_host_netns || active_bunker.is_some();
+    if in_bunker {
+        let scope = match active_bunker {
+            Some(name) => format!("bunker namespace '{}'", name),
+            None => "this bunker namespace".to_string(),
+        };
+        if live_sockets.is_empty() {
+            format!(
+                "🟢 [6/6] No unmasked host NSS/DNS IPC sockets detected in {}.",
+                scope
+            )
+        } else {
+            format!(
+                concat!(
+                    "🔴 [6/6] Unmasked host NSS/DNS IPC socket(s) visible inside {}: {}.\n",
+                    "   💡 Re-enter via 'bunker exec' (masks sockets automatically with /dev/null) or add InaccessiblePaths= to custom systemd units.",
+                ),
+                scope,
+                list.join(", ")
+            )
+        }
+    } else if live_sockets.is_empty() {
+        "🟢 [6/6] No host NSS/DNS IPC sockets detected on this host.".to_string()
+    } else {
+        format!(
+            concat!(
+                "🟢 [6/6] Detected host NSS/DNS IPC socket(s): {}.\n",
+                "   💡 'bunker exec' masks these automatically via /dev/null bind-mounts; add InaccessiblePaths= for custom systemd units.",
+            ),
+            list.join(", ")
+        )
     }
 }
 
@@ -353,12 +400,12 @@ pub fn handle_doctor_cmd(args: &[String]) -> Result<()> {
         }
     }
 
-    // [1/5] Host Tools
+    // [1/6] Host Tools
     let path_env = std::env::var_os("PATH");
     let tools_check = check_host_tools_with(path_env.as_deref(), STANDARD_TOOL_DIRS);
     println!("{}", format_host_tools_report(&tools_check));
 
-    // [2/5] Service Group & Desktop Session Membership
+    // [2/6] Service Group & Desktop Session Membership
     let euid = unsafe { libc::geteuid() };
     let uid = unsafe { libc::getuid() };
     let username = current_username(uid);
@@ -367,7 +414,7 @@ pub fn handle_doctor_cmd(args: &[String]) -> Result<()> {
     let group_state = classify_group_membership(euid, &username, group_info, &active_gids);
     println!("{}", format_group_report(&group_state));
 
-    // [3/5] Daemon Socket & bunkerd Liveness
+    // [3/6] Daemon Socket & bunkerd Liveness
     let socket_path =
         std::env::var("BUNKER_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET_PATH.to_string());
     let sock_report = inspect_daemon_socket_and_liveness_with(Path::new(&socket_path), |p| {
@@ -376,25 +423,25 @@ pub fn handle_doctor_cmd(args: &[String]) -> Result<()> {
     });
     println!("{}", sock_report);
 
-    // [4/5] Passwordless Execution Gateway
+    // [4/6] Passwordless Execution Gateway
     let gateway_ok =
         is_gateway_configured() || Path::new("/run/current-system/sw/bin/bunker-gate").exists();
     let is_nixos = Path::new("/etc/NIXOS").exists();
     println!("{}", format_gateway_report(gateway_ok, is_nixos));
 
-    // [5/5] Secret & License Storage Permissions
+    // [5/6] Secret & License Storage Permissions
     let issues = audit_secret_permissions();
     if issues.is_empty() {
-        println!("🟢 [5/5] All secret and license paths have strict permissions (0600/0700).");
+        println!("🟢 [5/6] All secret and license paths have strict permissions (0600/0700).");
     } else if fix {
         let fixed_count = fix_secret_permissions(&issues)?;
         println!(
-            "🟢 [5/5] Remediated permissions on {} path(s) to strict 0600/0700.",
+            "🟢 [5/6] Remediated permissions on {} path(s) to strict 0600/0700.",
             fixed_count
         );
     } else {
         println!(
-            "🟡 [5/5] Found {} secret permission issue(s):",
+            "🟡 [5/6] Found {} secret permission issue(s):",
             issues.len()
         );
         for issue in &issues {
@@ -407,6 +454,19 @@ pub fn handle_doctor_cmd(args: &[String]) -> Result<()> {
         }
         println!("   💡 Run 'bunker doctor --fix' to remediate.");
     }
+
+    // [6/6] Host NSS/DNS IPC Socket Isolation
+    let in_host_netns = is_in_host_netns().unwrap_or(true);
+    let active_bunker = detect_active_bunker_netns();
+    let live_dns_sockets = detect_live_host_dns_sockets();
+    println!(
+        "{}",
+        format_dns_socket_isolation_report(
+            in_host_netns,
+            active_bunker.as_deref(),
+            &live_dns_sockets
+        )
+    );
 
     Ok(())
 }
@@ -432,7 +492,7 @@ mod tests {
         let empty = check_host_tools_with(Some(tmp.as_os_str()), &[]);
         assert_eq!(empty.missing, vec!["ip", "wg", "sysctl"]);
         let report = format_host_tools_report(&empty);
-        assert!(report.contains("🔴 [1/5]"));
+        assert!(report.contains("🔴 [1/6]"));
         assert!(report.contains("wireguard-tools"));
 
         // Create executable ip, wg, sysctl
@@ -449,7 +509,7 @@ exit 0
         }
         let ok = check_host_tools_with(Some(tmp.as_os_str()), &[]);
         assert!(ok.missing.is_empty());
-        assert!(format_host_tools_report(&ok).contains("🟢 [1/5]"));
+        assert!(format_host_tools_report(&ok).contains("🟢 [1/6]"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -518,7 +578,7 @@ users:x:100:
         let missing_msg = inspect_daemon_socket_and_liveness_with(missing, |_| {
             panic!("ping must not be called when socket is missing")
         });
-        assert!(missing_msg.contains("🔴 [3/5]"));
+        assert!(missing_msg.contains("🔴 [3/6]"));
         assert!(missing_msg.contains("does not exist"));
 
         let tmp = std::env::temp_dir().join(format!(
@@ -535,7 +595,7 @@ users:x:100:
         fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o660)).unwrap();
 
         let ok_msg = inspect_daemon_socket_and_liveness_with(&sock_path, |_| Ok(IpcResponse::Pong));
-        assert!(ok_msg.contains("🟢 [3/5]"));
+        assert!(ok_msg.contains("🟢 [3/6]"));
         assert!(ok_msg.contains("PONG"));
 
         let perm_err_msg = inspect_daemon_socket_and_liveness_with(&sock_path, |_| {
@@ -544,8 +604,8 @@ users:x:100:
                 "permission denied",
             )))
         });
-        assert!(perm_err_msg.contains("🟡 [3/5]"));
-        assert!(perm_err_msg.contains("Check [2/5]"));
+        assert!(perm_err_msg.contains("🟡 [3/6]"));
+        assert!(perm_err_msg.contains("Check [2/6]"));
 
         let dead_msg = inspect_daemon_socket_and_liveness_with(&sock_path, |_| {
             Err(anyhow::Error::new(std::io::Error::new(
@@ -553,9 +613,55 @@ users:x:100:
                 "connection refused",
             )))
         });
-        assert!(dead_msg.contains("🔴 [3/5]"));
+        assert!(dead_msg.contains("🔴 [3/6]"));
         assert!(dead_msg.contains("systemctl restart bunkerd.service"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_format_dns_socket_isolation_report_states() {
+        let sockets = vec![
+            PathBuf::from("/run/nscd/socket"),
+            PathBuf::from("/run/avahi-daemon/socket"),
+        ];
+
+        // Inside unnamed bunker, clean
+        let bunker_clean = format_dns_socket_isolation_report(false, None, &[]);
+        assert!(bunker_clean.contains("🟢 [6/6]"));
+        assert!(bunker_clean.contains("this bunker namespace"));
+
+        // Named bunker detected even if in_host_netns fell back to true, clean
+        let named_clean = format_dns_socket_isolation_report(true, Some("vpn"), &[]);
+        assert!(named_clean.contains("🟢 [6/6]"));
+        assert!(named_clean.contains("bunker namespace 'vpn'"));
+
+        // Inside bunker, unmasked sockets exposed
+        let bunker_leaked = format_dns_socket_isolation_report(false, None, &sockets);
+        assert!(bunker_leaked.contains("🔴 [6/6]"));
+        assert!(bunker_leaked.contains("this bunker namespace"));
+        assert!(bunker_leaked.contains("/run/nscd/socket"));
+        assert!(bunker_leaked.contains("/run/avahi-daemon/socket"));
+        assert!(bunker_leaked.contains("bunker exec"));
+        assert!(bunker_leaked.contains("InaccessiblePaths="));
+
+        // Named bunker, unmasked sockets exposed
+        let named_leaked = format_dns_socket_isolation_report(true, Some("vpn"), &sockets);
+        assert!(named_leaked.contains("🔴 [6/6]"));
+        assert!(named_leaked.contains("bunker namespace 'vpn'"));
+        assert!(named_leaked.contains("/run/nscd/socket"));
+
+        // On host, no sockets
+        let host_clean = format_dns_socket_isolation_report(true, None, &[]);
+        assert!(host_clean.contains("🟢 [6/6]"));
+        assert!(host_clean.contains("No host NSS/DNS IPC sockets"));
+
+        // On host, sockets present (informational green)
+        let host_with_sockets = format_dns_socket_isolation_report(true, None, &sockets);
+        assert!(host_with_sockets.contains("🟢 [6/6]"));
+        assert!(host_with_sockets.contains("/run/nscd/socket"));
+        assert!(host_with_sockets.contains("/run/avahi-daemon/socket"));
+        assert!(host_with_sockets.contains("bunker exec"));
+        assert!(host_with_sockets.contains("InaccessiblePaths="));
     }
 }

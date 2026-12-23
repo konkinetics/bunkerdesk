@@ -125,6 +125,7 @@ systemd.services."snowflake-bunkered" = {
     RuntimeDirectoryMode = "0750";
     NetworkNamespacePath = "/run/netns/vpn-relay";
     BindReadOnlyPaths = [ "/etc/netns/vpn-relay/resolv.conf:/etc/resolv.conf" ];
+    InaccessiblePaths = [ "-/run/nscd/socket" "-/var/run/nscd/socket" "-/run/systemd/resolve/io.systemd.Resolve" "-/run/systemd/resolve/io.systemd.Resolve.Monitor" "-/run/avahi-daemon/socket" ];
     CapabilityBoundingSet = "";
     NoNewPrivileges = true;
     ExecStart = "${pkgs.snowflake}/bin/proxy";

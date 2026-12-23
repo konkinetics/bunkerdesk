@@ -4,6 +4,14 @@ All notable changes to **BunkerDesk** are documented here ([Keep a Changelog](ht
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-23
+
+### Security
+- **Host NSS/DNS Socket Leak Prevention (`bunker`, `nix/module.nix`):** Masked host `nscd`/`nsncd`, `systemd-resolved` Varlink, and `avahi-daemon` Unix sockets with `/dev/null` inside `bunker exec` mount namespaces (`CLONE_NEWNS`) and added `InaccessiblePaths=` to `services.bunkerdesk.confinedServices`, preventing `glibc` / `nss-resolve` lookups inside VPN and Air-Gap bunkers from escaping onto the host network.
+
+### Added
+- **6-Point Readiness Audit (`bunker doctor`):** Added Check `[6/6]` auditing host NSS/DNS IPC socket masking both on the host and inside unprivileged bunker namespaces.
+
 ## [1.1.1] - 2026-12-20
 
 ### Fixed

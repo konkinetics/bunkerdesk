@@ -1,5 +1,5 @@
-.\" BunkerDesk CLI manual page (v1.1.1)
-.TH BUNKER 1 "December 2026" "BunkerDesk 1.1.1" "User Commands"
+.\" BunkerDesk CLI manual page (v1.1.2)
+.TH BUNKER 1 "December 2026" "BunkerDesk 1.1.2" "User Commands"
 .SH NAME
 bunker \- Zero-Trust Topological VPN & Air-Gap Isolation CLI
 .SH SYNOPSIS
@@ -24,7 +24,7 @@ autonomous offline Air-Gap (\fBlo\fR-only) sandboxes.
 Applications launched via
 .B bunker exec
 enter the target network namespace (\fBCLONE_NEWNET\fR), bind-mount the namespace's
-isolated \fIresolv.conf\fR, permanently and irreversibly drop all root privileges back
+isolated \fIresolv.conf\fR and mask host NSS/DNS sockets with \fI/dev/null\fR, permanently and irreversibly drop all root privileges back
 to the calling user (\fBinitgroups\fR, \fBsetresgid\fR, \fBsetresuid\fR,
 \fBPR_SET_NO_NEW_PRIVS\fR), and apply per-bunker XDG/browser profile isolation, a sterile
 per-bunker D-Bus session bus, and ephemeral RAM web-link opener shims so clicked HTTP/HTTPS
@@ -46,10 +46,10 @@ Send an IPC heartbeat to
 and verify \fBPONG\fR liveness.
 .TP
 .B doctor [\fB\-\-fix\fR]
-Run the 5-point host readiness and security audit: [1/5] host tools (\fBip\fR, \fBwg\fR,
-\fBsysctl\fR), [2/5] \fBbunkerdesk\fR group and active session membership, [3/5] daemon
-socket and \fBPONG\fR health, [4/5] passwordless execution gateway, and [5/5] \fB0700\fR/\fB0600\fR
-secret and license permissions. Pass \fB\-\-fix\fR to automatically repair file and
+Run the 6-point host readiness and security audit: [1/6] host tools (\fBip\fR, \fBwg\fR,
+\fBsysctl\fR), [2/6] \fBbunkerdesk\fR group and active session membership, [3/6] daemon
+socket and \fBPONG\fR health, [4/6] passwordless execution gateway, [5/6] \fB0700\fR/\fB0600\fR
+secret and license permissions, and [6/6] host NSS/DNS IPC socket masking. Pass \fB\-\-fix\fR to automatically repair file and
 directory permissions.
 .SS Lifecycle & Configuration
 .TP

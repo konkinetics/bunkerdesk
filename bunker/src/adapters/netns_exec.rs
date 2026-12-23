@@ -15,12 +15,115 @@ use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{self, BufRead, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Host NSS/DNS IPC sockets that can bypass an isolated `/etc/resolv.conf`
+/// when visible inside a bunker mount namespace.
+pub const HOST_DNS_BYPASS_SOCKETS: &[&str] = &[
+    "/run/nscd/socket",
+    "/var/run/nscd/socket",
+    "/run/systemd/resolve/io.systemd.Resolve",
+    "/run/systemd/resolve/io.systemd.Resolve.Monitor",
+    "/run/avahi-daemon/socket",
+];
+
+/// Inspects the given paths (following symlinks) and returns deduplicated Unix sockets
+/// keyed by `(dev, ino)` while preserving first-seen order.
+pub(crate) fn detect_live_host_dns_sockets_with(paths: &[&Path]) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    for path in paths {
+        if let Ok(meta) = fs::metadata(path) {
+            if meta.file_type().is_socket() && seen.insert((meta.dev(), meta.ino())) {
+                found.push((*path).to_path_buf());
+            }
+        }
+    }
+    found
+}
+
+/// Detects live host NSS/DNS IPC sockets from [`HOST_DNS_BYPASS_SOCKETS`].
+pub fn detect_live_host_dns_sockets() -> Vec<PathBuf> {
+    let paths: Vec<&Path> = HOST_DNS_BYPASS_SOCKETS.iter().map(Path::new).collect();
+    detect_live_host_dns_sockets_with(&paths)
+}
+
+fn print_unmasked_dns_sockets_warning(sockets: &[PathBuf]) {
+    let list: Vec<String> = sockets.iter().map(|p| p.display().to_string()).collect();
+    eprintln!(
+        "\x1b[33m⚠️  [BUNKERDESK WARNING] Host NSS/DNS IPC socket(s) remain visible in this namespace ({}). Queries via nscd, systemd-resolved, or avahi may bypass the bunker's /etc/resolv.conf.\x1b[0m",
+        list.join(", ")
+    );
+}
+
+/// Bind-mounts `/dev/null` over every live host NSS/DNS IPC socket inside the
+/// current mount namespace so applications cannot bypass the bunker's `/etc/resolv.conf`.
+///
+/// # Safety
+///
+/// Must be called after `unshare(CLONE_NEWNS)` and setting `/` to `MS_REC | MS_PRIVATE`
+/// while still holding `CAP_SYS_ADMIN`. Fails closed on any mount error.
+unsafe fn mask_host_dns_sockets() -> Result<()> {
+    let c_dev_null = CString::new("/dev/null").context("CString /dev/null")?;
+    for raw_path in HOST_DNS_BYPASS_SOCKETS {
+        let Ok(meta) = fs::metadata(raw_path) else {
+            continue;
+        };
+        if !meta.file_type().is_socket() {
+            continue;
+        }
+
+        let canon = fs::canonicalize(raw_path)
+            .with_context(|| format!("Failed to canonicalize DNS socket '{}'", raw_path))?;
+
+        // Re-check without following symlinks: if an alias already masked the same inode
+        // (e.g. /run/nscd/socket and /var/run/nscd/socket), canon is now /dev/null.
+        let canon_meta = fs::symlink_metadata(&canon).with_context(|| {
+            format!(
+                "Failed to inspect canonical DNS socket '{}'",
+                canon.display()
+            )
+        })?;
+        if !canon_meta.file_type().is_socket() {
+            continue;
+        }
+
+        let canon_str = canon.to_str().with_context(|| {
+            format!("Non-UTF-8 canonical DNS socket path '{}'", canon.display())
+        })?;
+        let c_target = CString::new(canon_str).context("CString DNS socket target")?;
+        if libc::mount(
+            c_dev_null.as_ptr(),
+            c_target.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        ) != 0
+        {
+            let err = std::io::Error::last_os_error();
+            anyhow::bail!(
+                "Failed to mask host DNS socket '{}' by bind-mounting /dev/null: {}",
+                canon.display(),
+                err
+            );
+        }
+
+        let after_meta = fs::metadata(&canon)
+            .with_context(|| format!("Failed to verify masked DNS socket '{}'", canon.display()))?;
+        if after_meta.file_type().is_socket() {
+            anyhow::bail!(
+                "CRITICAL SECURITY FAILURE: Host DNS socket '{}' is still a socket after masking!",
+                canon.display()
+            );
+        }
+    }
+    Ok(())
+}
 
 /// Isolation and compatibility options for executing a process inside a bunker.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -658,6 +761,13 @@ pub fn exec_runner(
         cmd.env("DBUS_SESSION_BUS_ADDRESS", dbus_addr);
     } else {
         cmd.env("DBUS_SESSION_BUS_ADDRESS", BLOCKED_DBUS_ADDRESS);
+    }
+
+    if !isolation.compat_snap {
+        let live_dns_sockets = detect_live_host_dns_sockets();
+        if !live_dns_sockets.is_empty() {
+            print_unmasked_dns_sockets_warning(&live_dns_sockets);
+        }
     }
 
     let err = cmd.exec();
@@ -2091,6 +2201,8 @@ pub fn enter_netns_and_drop_privs_with_env_file(
                     }
                 }
             }
+
+            mask_host_dns_sockets()?;
         }
     }
 
@@ -2333,8 +2445,27 @@ pub fn exec_in_bunker(
     let mut final_args = iso_plan.prepend_args;
     final_args.extend_from_slice(args);
 
+    let live_dns_sockets = if isolation.compat_snap {
+        Vec::new()
+    } else {
+        detect_live_host_dns_sockets()
+    };
+
     // Direct nested execution when already inside the target network namespace (avoids sudo under PR_SET_NO_NEW_PRIVS)
-    if is_in_target_netns(netns_name).unwrap_or(false) {
+    let can_direct_nested = if is_in_target_netns(netns_name).unwrap_or(false) {
+        if live_dns_sockets.is_empty() {
+            true
+        } else if unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) } == 0 {
+            false
+        } else {
+            print_unmasked_dns_sockets_warning(&live_dns_sockets);
+            true
+        }
+    } else {
+        false
+    };
+
+    if can_direct_nested {
         let resolved_dbus = if isolation.uses_host_dbus() {
             None
         } else if isolated_dbus {
@@ -2820,13 +2951,57 @@ pub fn detect_host_daemon_client(command: &str) -> Option<&'static str> {
     }
 }
 
+/// Returns the first sorted valid network namespace name in `netns_dir` whose
+/// `(dev, ino)` matches `self_ns`, skipping symlinks and invalid names.
+pub(crate) fn detect_active_bunker_netns_with(self_ns: &Path, netns_dir: &Path) -> Option<String> {
+    let self_meta = fs::metadata(self_ns).ok()?;
+    let self_id = (self_meta.dev(), self_meta.ino());
+    let mut names: Vec<String> = fs::read_dir(netns_dir)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            let sym_meta = fs::symlink_metadata(&path).ok()?;
+            if sym_meta.file_type().is_symlink() {
+                return None;
+            }
+            let name = entry.file_name().into_string().ok()?;
+            validate_netns_name(&name).ok()?;
+            Some(name)
+        })
+        .collect();
+    names.sort();
+    for name in names {
+        let path = netns_dir.join(&name);
+        if let Ok(meta) = fs::metadata(&path) {
+            if (meta.dev(), meta.ino()) == self_id {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+/// Detects the active named network namespace in `/run/netns` matching `/proc/self/ns/net`.
+pub fn detect_active_bunker_netns() -> Option<String> {
+    detect_active_bunker_netns_with(Path::new("/proc/self/ns/net"), Path::new("/run/netns"))
+}
+
 /// Returns `true` if the current process is executing in the host's initial network namespace
 /// by comparing `(dev, ino)` of `/proc/self/ns/net` against `/proc/1/ns/net`.
+///
+/// When reading `/proc/1/ns/net` fails with `PermissionDenied` (unprivileged user),
+/// falls back to checking whether `/proc/self/ns/net` matches any entry in `/run/netns`.
 pub fn is_in_host_netns() -> Result<bool> {
     let self_meta = fs::metadata("/proc/self/ns/net")
         .context("Failed to read metadata of /proc/self/ns/net")?;
-    let init_meta =
-        fs::metadata("/proc/1/ns/net").context("Failed to read metadata of /proc/1/ns/net")?;
+    let init_meta = match fs::metadata("/proc/1/ns/net") {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(detect_active_bunker_netns().is_none());
+        }
+        Err(e) => return Err(e).context("Failed to read metadata of /proc/1/ns/net"),
+    };
     Ok(self_meta.dev() == init_meta.dev() && self_meta.ino() == init_meta.ino())
 }
 
@@ -3978,5 +4153,67 @@ EMPTY_VAL=
         assert!(helper.contains(
             "X-XFCE-CommandsWithParameter=\"/usr/bin/bunker\" exec --netns work -- firefox \"%s\";"
         ));
+    }
+
+    #[test]
+    fn test_detect_live_host_dns_sockets_dedup_and_non_socket() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::UnixListener;
+
+        let dir = TestDirGuard::new("bunker_dns_sockets");
+        let real_dir = dir.path.join("run");
+        let alias_dir = dir.path.join("var-run");
+        fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &alias_dir).unwrap();
+
+        let sock_real = real_dir.join("nscd.sock");
+        let _listener = UnixListener::bind(&sock_real).unwrap();
+        let sock_alias = alias_dir.join("nscd.sock");
+
+        let regular_file = real_dir.join("not-a-socket");
+        fs::write(&regular_file, "hello").unwrap();
+
+        let dev_null = Path::new("/dev/null");
+        let missing = real_dir.join("missing.sock");
+
+        let detected = detect_live_host_dns_sockets_with(&[
+            &sock_real,
+            &sock_alias,
+            &regular_file,
+            dev_null,
+            &missing,
+        ]);
+        assert_eq!(detected, vec![sock_real]);
+    }
+
+    #[test]
+    fn test_detect_active_bunker_netns_with_inode_match_and_symlink_skip() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TestDirGuard::new("bunker_active_netns");
+        let self_ns = dir.path.join("self_ns");
+        let other_ns = dir.path.join("other_ns");
+        let netns_dir = dir.path.join("netns");
+        fs::create_dir_all(&netns_dir).unwrap();
+        fs::write(&self_ns, "self").unwrap();
+        fs::write(&other_ns, "other").unwrap();
+
+        // Symlink pointing to self_ns must be skipped even though it sorts first.
+        symlink(&self_ns, netns_dir.join("aaa-link")).unwrap();
+        // Non-matching namespace inode.
+        fs::hard_link(&other_ns, netns_dir.join("bbb-other")).unwrap();
+        // Invalid netns name (contains space) pointing to self_ns must be skipped.
+        fs::hard_link(&self_ns, netns_dir.join("000 bad name")).unwrap();
+
+        assert_eq!(detect_active_bunker_netns_with(&self_ns, &netns_dir), None);
+
+        // Two matching hard links: sorted order picks the lexicographically first one.
+        fs::hard_link(&self_ns, netns_dir.join("zzz-work")).unwrap();
+        fs::hard_link(&self_ns, netns_dir.join("ccc-vpn")).unwrap();
+
+        assert_eq!(
+            detect_active_bunker_netns_with(&self_ns, &netns_dir),
+            Some("ccc-vpn".to_string())
+        );
     }
 }

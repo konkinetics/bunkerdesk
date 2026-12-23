@@ -1,5 +1,5 @@
-.\" BunkerDesk daemon manual page (v1.1.1)
-.TH BUNKERD 8 "December 2026" "BunkerDesk 1.1.1" "System Administration"
+.\" BunkerDesk daemon manual page (v1.1.2)
+.TH BUNKERD 8 "December 2026" "BunkerDesk 1.1.2" "System Administration"
 .SH NAME
 bunkerd \- BunkerDesk Topological Network Isolation Daemon
 .SH SYNOPSIS
@@ -69,7 +69,7 @@ and
 .SH SYSTEMD SERVICE ISOLATION
 Any background system daemon (for example \fBmonerod\fR, \fBsnowflake\-proxy\fR,
 \fBtransmission\-daemon\fR, or \fBlibp2p\-relay\fR) can be locked permanently into a
-headless bunker namespace using five standard
+headless bunker namespace using six standard
 .BR systemd.service (5)
 directives:
 .PP
@@ -81,6 +81,7 @@ After=bunkerdesk\-tunnel\-vpn\-relay.service
 [Service]
 NetworkNamespacePath=/run/netns/vpn\-relay
 BindReadOnlyPaths=/etc/netns/vpn\-relay/resolv.conf:/etc/resolv.conf
+InaccessiblePaths=\-/run/nscd/socket \-/var/run/nscd/socket \-/run/systemd/resolve/io.systemd.Resolve \-/run/systemd/resolve/io.systemd.Resolve.Monitor \-/run/avahi\-daemon/socket
 NoNewPrivileges=true
 .fi
 .SH ENVIRONMENT

@@ -60,7 +60,7 @@ BunkerDesk follows a hybrid **MIT Open Core + Proprietary Pro** model (`LICENSE`
 
 ## 3. Release Roadmap (`KDS-02`: `v1.1.0` → `v2.0.0`)
 
-* **`v1.1.1` (Current Release):** Per-application WireGuard & Air-Gap (`lo`-only) kernel namespaces, sterile per-bunker D-Bus & automatic RAM web-link containment (`xdg-open`/`gio`/`exo-open` shims), ChaCha20-encrypted `bunker-store` (`Machine-Bound` / `Portable Keyfile`, `MRU-4` app history, system bunker notes), `/proc` process tree & `SIGSTOP`/`SIGCONT`/`SIGKILL` control, 3-tier tunnel resilience (L1 fail-closed kill-switch, L2 `6×3s` fast stabilization & backoff self-healing, L3 `bunker reconnect`), `bunkerd` capability de-escalation, `bunker doctor` 5-point readiness check, English-only `bunker-ui` with per-bunker `Start ▾` menus and `Shortcut Properties`, and offline `Ed25519` Pro licensing.
+* **`v1.1.2` (Current Release):** Per-application WireGuard & Air-Gap (`lo`-only) kernel namespaces, sterile per-bunker D-Bus & automatic RAM web-link containment (`xdg-open`/`gio`/`exo-open` shims), ChaCha20-encrypted `bunker-store` (`Machine-Bound` / `Portable Keyfile`, `MRU-4` app history, system bunker notes), `/proc` process tree & `SIGSTOP`/`SIGCONT`/`SIGKILL` control, 3-tier tunnel resilience (L1 fail-closed kill-switch, L2 `6×3s` fast stabilization & backoff self-healing, L3 `bunker reconnect`), `bunkerd` capability de-escalation, `bunker doctor` 6-point readiness check, English-only `bunker-ui` with per-bunker `Start ▾` menus and `Shortcut Properties`, and offline `Ed25519` Pro licensing.
 * **`v1.2.0` (Planned — Desktop Ergonomics & Native Distribution Packages):**
   * Unified **Object -> Action** bunker detail card in `bunker-ui` (replacing any dual simple/expert UI split) with a collapsible process tree and classic top menu bar.
   * Managed OS application menu launchers with shield badges (`X-BunkerDesk-Managed=true`, stripping `DBusActivatable=true` to block GNOME/KDE host-bus escapes).
@@ -83,7 +83,7 @@ To prevent turning the privileged daemon (`bunkerd`) into a Remote Code Executio
 * **`bunker exec` acts as the minimal capability-scoped gateway:**
   1. Verifies target network namespace presence (and prints optional `--warn-offline` or host-daemon Poka-Yoke warnings).
   2. Preserves required desktop/locale variables while isolating XDG/browser profiles (`~/.local/share/bunkerdesk/env/<name>/`), spawning a sterile per-bunker D-Bus bus, and injecting RAM web-link opener shims.
-  3. Enters `/run/netns/<name>` via `libc::setns(fd, CLONE_NEWNET)` and bind-mounts `/etc/netns/<name>/resolv.conf` inside a private mount namespace.
+  3. Enters `/run/netns/<name>` via `libc::setns(fd, CLONE_NEWNET)` and bind-mounts `/etc/netns/<name>/resolv.conf` (while masking host NSS/DNS sockets with `/dev/null`) inside a private mount namespace.
   4. Permanently and irreversibly drops root privileges back to the calling user (`initgroups`, `setresgid`, `setresuid`, `prctl(PR_SET_NO_NEW_PRIVS)`).
   5. Replaces the process image (`execvp`) with the target application.
 
@@ -93,5 +93,5 @@ To prevent turning the privileged daemon (`bunkerd`) into a Remote Code Executio
 
 1. **Zero Filesystem & Image Tax (Host-Native Execution — `v1.1.0`):** Processes inside a BunkerDesk namespace use host binaries, GPU drivers, audio, fonts, and hardware tokens directly — zero container images to rebuild or patch.
 2. **Kernel Inode Process X-Ray (`bunker ps`, `bunker top`, `bunker-ui` — `v1.1.0`):** Real-time `/proc` namespace-inode inspection shows every PID inside each bunker with instant `SIGSTOP` / `SIGCONT` / `SIGKILL` control.
-3. **5-Line `systemd` Daemon Binding (`v1.1.0`):** Lock background services (`monerod`, `snowflake-proxy`, `transmission-daemon`, `libp2p-relay`) into any headless bunker via standard `NetworkNamespacePath=` and `BindReadOnlyPaths=` directives — or 1-line `services.bunkerdesk.confinedServices` on NixOS (see [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)).
+3. **6-Line `systemd` Daemon Binding (`v1.1.2`):** Lock background services (`monerod`, `snowflake-proxy`, `transmission-daemon`, `libp2p-relay`) into any headless bunker via standard `NetworkNamespacePath=`, `BindReadOnlyPaths=`, and `InaccessiblePaths=` directives — or 1-line `services.bunkerdesk.confinedServices` on NixOS (see [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)).
 4. **Future Enterprise Extensions (`v1.3.0+` Roadmap):** Landlock single-folder jails & live DNS/`nftables` domain allow-lists for AI coding agents (`v1.3.0`), automated `systemd` drop-in helpers, and verifiable topology audit reports.

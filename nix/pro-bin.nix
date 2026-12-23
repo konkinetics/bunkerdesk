@@ -12,10 +12,10 @@
   libxi,
   libxrandr,
   dbus,
-  version ? "1.1.1",
+  version ? "1.1.2",
   localTarball ? null,
   url ? "https://github.com/konkinetics/bunkerdesk/releases/download/v${version}/bunkerdesk-pro-${version}-x86_64-linux.tar.gz",
-  sha256 ? "3761dfb9065d364582256ad9332af898ee0d5a608ec87f318fb513e5bbb5dc51",
+  sha256 ? "53855ae00b6ca76b9408da9e182b6300b5e0267b1d2fab251221da09eaafbc89",
 }:
 
 let

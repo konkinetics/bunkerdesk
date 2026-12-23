@@ -302,6 +302,7 @@ in
           serviceConfig = {
             NetworkNamespacePath = "/run/netns/${nsName}";
             BindReadOnlyPaths = [ "/etc/netns/${nsName}/resolv.conf:/etc/resolv.conf" ];
+            InaccessiblePaths = [ "-/run/nscd/socket" "-/var/run/nscd/socket" "-/run/systemd/resolve/io.systemd.Resolve" "-/run/systemd/resolve/io.systemd.Resolve.Monitor" "-/run/avahi-daemon/socket" ];
             NoNewPrivileges = lib.mkDefault true;
           };
         }

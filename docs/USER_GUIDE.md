@@ -1,6 +1,6 @@
 # BunkerDesk User Guide
 
-**Version:** `v1.1.1`  
+**Version:** `v1.1.2`  
 **Audience:** Linux desktop users, privacy engineers, and system administrators
 
 BunkerDesk isolates desktop applications, CLI tools, and background system services inside dedicated Linux kernel network namespaces (`netns`) backed by WireGuard VPN tunnels or autonomous offline Air-Gap sandboxes. Because isolation is enforced by kernel topology rather than user-space firewall rules, a dropped VPN tunnel leaves processes inside that namespace with **no route to your physical network card** — eliminating host IP, IPv6, and DNS leaks by construction.
@@ -88,7 +88,7 @@ BunkerDesk is installed and your user session belongs to the `bunkerdesk` group 
 
 ### Procedure
 
-1. **Verify all 5 host readiness checks are green:**
+1. **Verify all 6 host readiness checks are green:**
    ```bash
    bunker doctor
    ```
@@ -258,9 +258,9 @@ Every bunker row has a **`Start ▾`** button (also available via right-click ->
 
 **Goal:** Bind a permanent `systemd` daemon into a dedicated headless bunker (for example `vpn-relay`) so it starts automatically at boot, uses the bunker's isolated DNS, exposes zero listening ports on your host NIC, and stops immediately if the bunker is torn down.
 
-#### Part A: The 5-Line `systemd` Isolation Template
+#### Part A: The 6-Line `systemd` Isolation Template
 
-Add these five core directives to a `systemd` drop-in (`/etc/systemd/system/<service>.service.d/bunker.conf` on FHS Linux) or declarative `systemd.services.<service>` definition on NixOS:
+Add these six core directives to a `systemd` drop-in (`/etc/systemd/system/<service>.service.d/bunker.conf` on FHS Linux) or declarative `systemd.services.<service>` definition on NixOS:
 
 ```ini
 [Unit]
@@ -270,6 +270,7 @@ After=bunkerdesk-tunnel-vpn-relay.service
 [Service]
 NetworkNamespacePath=/run/netns/vpn-relay
 BindReadOnlyPaths=/etc/netns/vpn-relay/resolv.conf:/etc/resolv.conf
+InaccessiblePaths=-/run/nscd/socket -/var/run/nscd/socket -/run/systemd/resolve/io.systemd.Resolve -/run/systemd/resolve/io.systemd.Resolve.Monitor -/run/avahi-daemon/socket
 NoNewPrivileges=true
 ```
 
@@ -363,7 +364,7 @@ Run `bunker --help` or `bunker help <command>` anytime for built-in examples.
 | `bunker [status]` | Open Core | Show live interface state, tunnel IPv4, probe target, and health hints for all discovered bunkers. |
 | `bunker ps [--json]` | Open Core | List active bunkers and every isolated process (`PID`, `Running`/`Paused` state, command line) in text or JSON. |
 | `bunker ping` | Open Core | Send an IPC heartbeat to `bunkerd` and verify `PONG` liveness. |
-| `bunker doctor [--fix]` | Open Core | Run the 5-point host readiness and `0600`/`0700` secret permission audit (`--fix` repairs file/dir permissions). |
+| `bunker doctor [--fix]` | Open Core | Run the 6-point host readiness and `0600`/`0700` secret permission audit (`--fix` repairs file/dir permissions). |
 | `bunker new <alias> (--config <path> \| --air-gap) [--headless] [--force]` | Open Core | Save an encrypted WireGuard or Air-Gap profile to `sessions.json` and immediately bring up the namespace. |
 | `bunker up [<alias>] [--netns <name>] [--config <file> \| --air-gap] [--headless]` | Open Core | Activate a saved bunker alias or provision a namespace directly from a config file or `--air-gap` (default netns: `vpn`). |
 | `bunker reconnect [<alias_or_netns>]` | Open Core | Re-resolve peer endpoint on the host network and refresh an active WireGuard tunnel without closing running apps. |
@@ -467,7 +468,7 @@ Laptop suspend/resume cycles, Wi-Fi failovers, and ISP NAT timeouts are handled 
 | **Bunker row highlights `OFFLINE` (`TUNNEL DEGRADED` banner) after laptop wake or Wi-Fi switch** | NAT mapping expired during suspend or Wi-Fi roaming had not finished yet. | Wait 5–15 seconds for L2 fast stabilization. If still degraded, click **`RECON`** in `bunker-ui` or run `bunker reconnect <name>`. |
 | **DNS resolution fails inside an Ubuntu Snap browser** | Snap confinement uses AppArmor mount rules and expects a local resolver on `127.0.0.53:53`. | Ensure the WireGuard bunker was brought up by `bunkerd` (which binds the in-bunker DNS forwarder on `127.0.0.53:53`). If invoking a custom wrapper script around a Snap binary, add `--compat-snap`. |
 | **Clicking a link in a sandboxed app opens the wrong browser inside the bunker** | Multiple browsers are installed and the automatic opener shim picked the first candidate in `PATH` (`firefox`). | Set `-e BUNKERDESK_BROWSER=librewolf` (or your preferred browser binary) in `bunker exec` or right-click **`Shortcut Properties`** in `bunker-ui`. Never enable `--share-dbus` just to handle URLs. |
-| **Yellow permission warning in `bunker-ui` or Check `[5/5]` in `bunker doctor`** | File copy, backup restore, or custom `umask` left secret paths readable by group/others. | Click **`Fix Permissions (0600/0700)`** in `bunker-ui` or run `bunker doctor --fix`. |
+| **Yellow permission warning in `bunker-ui` or Check `[5/6]` in `bunker doctor`** | File copy, backup restore, or custom `umask` left secret paths readable by group/others. | Click **`Fix Permissions (0600/0700)`** in `bunker-ui` or run `bunker doctor --fix`. |
 | **Safety warning printed when running `docker`, `podman`, or `virsh` via `bunker exec`** | Those CLI clients talk over a Unix socket to a root daemon running in the host network namespace. | Expected Poka-Yoke warning: containers or VMs started by a host daemon will **not** inherit the bunker's VPN isolation. |
 | **GUI app launched via CLI has no audio, display, or theme** | Invoked with `--minimal-env`, which intentionally strips X11/Wayland/PipeWire/font variables. | Omit `--minimal-env` for graphical apps; reserve `--minimal-env --no-dbus` for CLI tools, servers, and background jobs. |
 
