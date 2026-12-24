@@ -32,6 +32,36 @@ pub const HOST_DNS_BYPASS_SOCKETS: &[&str] = &[
     "/run/avahi-daemon/socket",
 ];
 
+/// Host NSS/DNS IPC socket directories to mask with read-only empty `tmpfs`
+/// inside a bunker mount namespace.
+#[allow(dead_code)]
+pub const HOST_DNS_BYPASS_DIRS: &[&str] = &["/run/nscd", "/var/run/nscd", "/run/avahi-daemon"];
+
+const MAX_FALLBACK_RESOLV_BYTES: u64 = 65_536;
+const MAX_SELINUX_XATTR_BYTES: usize = 512;
+
+/// Returns canonicalized paths of existing directories from `paths`,
+/// deduplicated while preserving first-seen order.
+#[cfg(test)]
+pub(crate) fn collect_existing_canonical_dirs(paths: &[&Path]) -> Result<Vec<PathBuf>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut dirs = Vec::new();
+    for path in paths {
+        let Ok(meta) = fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let canon = fs::canonicalize(path)
+            .with_context(|| format!("Failed to canonicalize directory '{}'", path.display()))?;
+        if seen.insert(canon.clone()) {
+            dirs.push(canon);
+        }
+    }
+    Ok(dirs)
+}
+
 /// Inspects the given paths (following symlinks) and returns deduplicated Unix sockets
 /// keyed by `(dev, ino)` while preserving first-seen order.
 pub(crate) fn detect_live_host_dns_sockets_with(paths: &[&Path]) -> Vec<PathBuf> {
@@ -122,6 +152,610 @@ unsafe fn mask_host_dns_sockets() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+fn read_fallback_resolv_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("Failed to inspect fallback '{}'", path.display()));
+        }
+    };
+    if !meta.is_file() || meta.len() > MAX_FALLBACK_RESOLV_BYTES {
+        return Ok(None);
+    }
+    let file = File::open(path)
+        .with_context(|| format!("Failed to open fallback '{}'", path.display()))?;
+    let mut buf = Vec::new();
+    io::Read::read_to_end(
+        &mut io::Read::take(file, MAX_FALLBACK_RESOLV_BYTES + 1),
+        &mut buf,
+    )
+    .with_context(|| format!("Failed to read fallback '{}'", path.display()))?;
+    if buf.len() as u64 > MAX_FALLBACK_RESOLV_BYTES {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
+fn path_to_cstring(path: &Path, label: &str) -> Result<CString> {
+    let s = path
+        .to_str()
+        .with_context(|| format!("Non-UTF-8 {} path '{}'", label, path.display()))?;
+    CString::new(s).with_context(|| format!("Invalid {} path '{}'", label, path.display()))
+}
+
+fn is_enoent(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ENOENT)
+}
+
+fn path_entry_exists(path: &Path) -> bool {
+    !matches!(fs::symlink_metadata(path), Err(e) if is_enoent(&e))
+}
+
+fn get_selinux_label(path: &Path) -> Option<Vec<u8>> {
+    let c_path = path_to_cstring(path, "selinux").ok()?;
+    let c_attr = CString::new("security.selinux").ok()?;
+    let mut buf = vec![0u8; MAX_SELINUX_XATTR_BYTES];
+    let n = unsafe {
+        libc::lgetxattr(
+            c_path.as_ptr(),
+            c_attr.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    if n > 0 {
+        buf.truncate(n as usize);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+fn set_selinux_label(path: &Path, label: Option<&[u8]>) {
+    let Some(bytes) = label else {
+        return;
+    };
+    let (Ok(c_path), Ok(c_attr)) = (
+        path_to_cstring(path, "selinux"),
+        CString::new("security.selinux"),
+    ) else {
+        return;
+    };
+    unsafe {
+        let _ = libc::lsetxattr(
+            c_path.as_ptr(),
+            c_attr.as_ptr(),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            0,
+        );
+    }
+}
+
+/// Bind-mounts `src` onto `dst` and remounts the bind target read-only while
+/// preserving existing `ST_NOSUID|ST_NODEV|ST_NOEXEC` and atime mount flags.
+///
+/// # Safety
+///
+/// Must be called inside a private mount namespace while holding `CAP_SYS_ADMIN`.
+/// Fails closed on any mount or `statvfs` error.
+unsafe fn bind_mount_file_readonly(src: &Path, dst: &Path) -> Result<()> {
+    let c_src = path_to_cstring(src, "bind src")?;
+    let c_dst = path_to_cstring(dst, "bind dst")?;
+    if libc::mount(
+        c_src.as_ptr(),
+        c_dst.as_ptr(),
+        std::ptr::null(),
+        libc::MS_BIND,
+        std::ptr::null(),
+    ) != 0
+    {
+        let err = io::Error::last_os_error();
+        anyhow::bail!(
+            "Failed to bind-mount '{}' over '{}': {}",
+            src.display(),
+            dst.display(),
+            err
+        );
+    }
+
+    let mut st: libc::statvfs = std::mem::zeroed();
+    if libc::statvfs(c_dst.as_ptr(), &mut st) != 0 {
+        let err = io::Error::last_os_error();
+        anyhow::bail!(
+            "Failed to query statvfs on bind-mount '{}': {}",
+            dst.display(),
+            err
+        );
+    }
+
+    let mut preserved: libc::c_ulong = 0;
+    if (st.f_flag & libc::ST_NOSUID) != 0 {
+        preserved |= libc::MS_NOSUID;
+    }
+    if (st.f_flag & libc::ST_NODEV) != 0 {
+        preserved |= libc::MS_NODEV;
+    }
+    if (st.f_flag & libc::ST_NOEXEC) != 0 {
+        preserved |= libc::MS_NOEXEC;
+    }
+    if (st.f_flag & libc::ST_NOATIME) != 0 {
+        preserved |= libc::MS_NOATIME;
+    }
+    if (st.f_flag & libc::ST_NODIRATIME) != 0 {
+        preserved |= libc::MS_NODIRATIME;
+    }
+    if (st.f_flag & libc::ST_RELATIME) != 0 {
+        preserved |= libc::MS_RELATIME;
+    }
+
+    if libc::mount(
+        std::ptr::null(),
+        c_dst.as_ptr(),
+        std::ptr::null(),
+        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | preserved,
+        std::ptr::null(),
+    ) != 0
+    {
+        let err = io::Error::last_os_error();
+        anyhow::bail!(
+            "Failed to remount bind-mount '{}' read-only: {}",
+            dst.display(),
+            err
+        );
+    }
+    Ok(())
+}
+
+struct DetachMountGuard {
+    target: CString,
+    active: bool,
+}
+
+impl DetachMountGuard {
+    fn new(target: CString) -> Self {
+        Self {
+            target,
+            active: true,
+        }
+    }
+
+    fn detach_now(&mut self) {
+        if self.active {
+            self.active = false;
+            unsafe {
+                libc::umount2(self.target.as_ptr(), libc::MNT_DETACH);
+            }
+        }
+    }
+}
+
+impl Drop for DetachMountGuard {
+    fn drop(&mut self) {
+        self.detach_now();
+    }
+}
+
+unsafe fn bind_mount_entry_ignore_enoent(
+    src: &Path,
+    dst: &Path,
+    flags: libc::c_ulong,
+) -> Result<()> {
+    let c_src = path_to_cstring(src, "mirror src")?;
+    let c_dst = path_to_cstring(dst, "mirror dst")?;
+    if libc::mount(
+        c_src.as_ptr(),
+        c_dst.as_ptr(),
+        std::ptr::null(),
+        flags,
+        std::ptr::null(),
+    ) != 0
+    {
+        let err = io::Error::last_os_error();
+        if is_enoent(&err) {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "Failed to bind-mount '{}' onto '{}': {}",
+            src.display(),
+            dst.display(),
+            err
+        );
+    }
+    Ok(())
+}
+
+unsafe fn mirror_runtime_entry(src: &Path, dst: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(src) {
+        Ok(m) => m,
+        Err(e) if is_enoent(&e) => return Ok(()),
+        Err(e) => {
+            return Err(e).with_context(|| format!("Failed to inspect '{}'", src.display()));
+        }
+    };
+
+    if meta.file_type().is_symlink() {
+        let target = match fs::read_link(src) {
+            Ok(t) => t,
+            Err(e) if is_enoent(&e) => return Ok(()),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Failed to read symlink '{}'", src.display()));
+            }
+        };
+        std::os::unix::fs::symlink(&target, dst).with_context(|| {
+            format!(
+                "Failed to recreate symlink '{}' -> '{}'",
+                dst.display(),
+                target.display()
+            )
+        })?;
+    } else if meta.is_dir() {
+        fs::create_dir(dst)
+            .with_context(|| format!("Failed to create mirror dir '{}'", dst.display()))?;
+        bind_mount_entry_ignore_enoent(src, dst, libc::MS_BIND | libc::MS_REC)?;
+    } else {
+        File::create(dst)
+            .with_context(|| format!("Failed to create mirror mountpoint '{}'", dst.display()))?;
+        bind_mount_entry_ignore_enoent(src, dst, libc::MS_BIND)?;
+    }
+    Ok(())
+}
+
+fn create_stub_dir(path: &Path, mode: u32, label: Option<&[u8]>) -> Result<()> {
+    fs::create_dir(path)
+        .with_context(|| format!("Failed to create stub directory '{}'", path.display()))?;
+    set_selinux_label(path, label);
+    fs::set_permissions(path, Permissions::from_mode(mode))
+        .with_context(|| format!("Failed to chmod stub directory '{}'", path.display()))?;
+    Ok(())
+}
+
+unsafe fn isolate_runtime_tree(
+    target_dir: &Path,
+    stage_root: &Path,
+    handle_resolved: bool,
+    resolv_src_opt: Option<&Path>,
+) -> Result<()> {
+    let target_label = get_selinux_label(target_dir);
+    let resolve_files = ["stub-resolv.conf", "resolv.conf"];
+    let mut fallback_contents: Vec<(&str, Option<Vec<u8>>)> = Vec::new();
+    if handle_resolved && resolv_src_opt.is_none() {
+        let resolve_dir = target_dir.join("systemd").join("resolve");
+        for name in resolve_files {
+            fallback_contents.push((name, read_fallback_resolv_bytes(&resolve_dir.join(name))?));
+        }
+    }
+
+    let stage_old = stage_root.join("old");
+    let stage_new = stage_root.join("new");
+    fs::create_dir(&stage_old)
+        .with_context(|| format!("Failed to create staging dir '{}'", stage_old.display()))?;
+    fs::create_dir(&stage_new)
+        .with_context(|| format!("Failed to create staging dir '{}'", stage_new.display()))?;
+
+    let c_target = path_to_cstring(target_dir, "runtime target")?;
+    let c_stage_old = path_to_cstring(&stage_old, "stage old")?;
+    let c_stage_new = path_to_cstring(&stage_new, "stage new")?;
+    let c_tmpfs = CString::new("tmpfs").context("CString tmpfs")?;
+    let c_new_opts =
+        CString::new("size=16m,nr_inodes=4096,mode=0755").context("CString runtime tmpfs opts")?;
+
+    if libc::mount(
+        c_target.as_ptr(),
+        c_stage_old.as_ptr(),
+        std::ptr::null(),
+        libc::MS_BIND | libc::MS_REC,
+        std::ptr::null(),
+    ) != 0
+    {
+        let err = io::Error::last_os_error();
+        let _ = fs::remove_dir(&stage_new);
+        let _ = fs::remove_dir(&stage_old);
+        anyhow::bail!(
+            "Failed to bind-mount '{}' onto '{}': {}",
+            target_dir.display(),
+            stage_old.display(),
+            err
+        );
+    }
+    let mut old_guard = DetachMountGuard::new(c_stage_old.clone());
+
+    if libc::mount(
+        std::ptr::null(),
+        c_stage_old.as_ptr(),
+        std::ptr::null(),
+        libc::MS_REC | libc::MS_PRIVATE,
+        std::ptr::null(),
+    ) != 0
+    {
+        let err = io::Error::last_os_error();
+        old_guard.detach_now();
+        let _ = fs::remove_dir(&stage_new);
+        let _ = fs::remove_dir(&stage_old);
+        anyhow::bail!(
+            "Failed to mark staging mount '{}' private: {}",
+            stage_old.display(),
+            err
+        );
+    }
+
+    if libc::mount(
+        c_tmpfs.as_ptr(),
+        c_stage_new.as_ptr(),
+        c_tmpfs.as_ptr(),
+        libc::MS_NOSUID | libc::MS_NODEV,
+        c_new_opts.as_ptr().cast(),
+    ) != 0
+    {
+        let err = io::Error::last_os_error();
+        old_guard.detach_now();
+        let _ = fs::remove_dir(&stage_new);
+        let _ = fs::remove_dir(&stage_old);
+        anyhow::bail!(
+            "Failed to mount staging tmpfs on '{}': {}",
+            stage_new.display(),
+            err
+        );
+    }
+    let mut new_guard = DetachMountGuard::new(c_stage_new.clone());
+    set_selinux_label(&stage_new, target_label.as_deref());
+
+    let entries = fs::read_dir(&stage_old)
+        .with_context(|| format!("Failed to read staging dir '{}'", stage_old.display()))?;
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) if is_enoent(&e) => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Failed to iterate staging dir '{}'", stage_old.display())
+                });
+            }
+        };
+        let name = entry.file_name();
+        if name == "nscd" || name == "avahi-daemon" {
+            continue;
+        }
+        let src_entry = stage_old.join(&name);
+        let dst_entry = stage_new.join(&name);
+
+        if handle_resolved && name == "systemd" {
+            let meta = match fs::symlink_metadata(&src_entry) {
+                Ok(m) => m,
+                Err(e) if is_enoent(&e) => continue,
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("Failed to inspect '{}'", src_entry.display()));
+                }
+            };
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                let systemd_label = get_selinux_label(&src_entry);
+                create_stub_dir(&dst_entry, 0o755, systemd_label.as_deref())?;
+
+                let sub_entries = fs::read_dir(&src_entry).with_context(|| {
+                    format!("Failed to read staging dir '{}'", src_entry.display())
+                })?;
+                for sub_res in sub_entries {
+                    let sub_entry = match sub_res {
+                        Ok(e) => e,
+                        Err(e) if is_enoent(&e) => continue,
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!("Failed to iterate staging dir '{}'", src_entry.display())
+                            });
+                        }
+                    };
+                    let sub_name = sub_entry.file_name();
+                    if sub_name == "resolve" {
+                        continue;
+                    }
+                    mirror_runtime_entry(&src_entry.join(&sub_name), &dst_entry.join(&sub_name))?;
+                }
+
+                let resolve_old = src_entry.join("resolve");
+                let resolve_label = get_selinux_label(&resolve_old);
+                let resolve_new = dst_entry.join("resolve");
+                create_stub_dir(&resolve_new, 0o755, resolve_label.as_deref())?;
+
+                if let Some(resolv_src) = resolv_src_opt {
+                    for rf in resolve_files {
+                        let dst = resolve_new.join(rf);
+                        File::create(&dst).with_context(|| {
+                            format!("Failed to create resolv mountpoint '{}'", dst.display())
+                        })?;
+                        fs::set_permissions(&dst, Permissions::from_mode(0o444)).with_context(
+                            || format!("Failed to chmod resolv mountpoint '{}'", dst.display()),
+                        )?;
+                        bind_mount_file_readonly(resolv_src, &dst)?;
+                    }
+                } else {
+                    for (rf, data) in &fallback_contents {
+                        if let Some(bytes) = data {
+                            let dst = resolve_new.join(rf);
+                            fs::write(&dst, bytes).with_context(|| {
+                                format!("Failed to write fallback resolv file '{}'", dst.display())
+                            })?;
+                            fs::set_permissions(&dst, Permissions::from_mode(0o444)).with_context(
+                                || {
+                                    format!(
+                                        "Failed to chmod fallback resolv file '{}'",
+                                        dst.display()
+                                    )
+                                },
+                            )?;
+                        }
+                    }
+                }
+
+                fs::set_permissions(&resolve_new, Permissions::from_mode(0o555)).with_context(
+                    || {
+                        format!(
+                            "Failed to set read-only mode on '{}'",
+                            resolve_new.display()
+                        )
+                    },
+                )?;
+                fs::set_permissions(&dst_entry, Permissions::from_mode(0o555)).with_context(
+                    || format!("Failed to set read-only mode on '{}'", dst_entry.display()),
+                )?;
+                continue;
+            }
+        }
+
+        mirror_runtime_entry(&src_entry, &dst_entry)?;
+    }
+
+    for stub in ["nscd", "avahi-daemon"] {
+        let stub_label = get_selinux_label(&stage_old.join(stub));
+        create_stub_dir(&stage_new.join(stub), 0o555, stub_label.as_deref())?;
+    }
+
+    if libc::mount(
+        std::ptr::null(),
+        c_stage_new.as_ptr(),
+        std::ptr::null(),
+        libc::MS_REMOUNT | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_RDONLY,
+        std::ptr::null(),
+    ) != 0
+    {
+        let err = io::Error::last_os_error();
+        anyhow::bail!(
+            "Failed to remount staging tmpfs '{}' read-only: {}",
+            stage_new.display(),
+            err
+        );
+    }
+
+    if libc::mount(
+        c_stage_new.as_ptr(),
+        c_target.as_ptr(),
+        std::ptr::null(),
+        libc::MS_BIND | libc::MS_REC,
+        std::ptr::null(),
+    ) != 0
+    {
+        let err = io::Error::last_os_error();
+        anyhow::bail!(
+            "Failed to install private runtime tree onto '{}': {}",
+            target_dir.display(),
+            err
+        );
+    }
+
+    new_guard.detach_now();
+    old_guard.detach_now();
+    let _ = fs::remove_dir(&stage_new);
+    let _ = fs::remove_dir(&stage_old);
+    Ok(())
+}
+
+/// Isolates host NSS/DNS IPC socket directories and `/etc/resolv.conf` inside
+/// the current private mount namespace using a private read-only `/run` tree.
+///
+/// # Safety
+///
+/// Must be called after `unshare(CLONE_NEWNS)` and setting `/` to `MS_REC | MS_PRIVATE`
+/// while still holding `CAP_SYS_ADMIN`. Fails closed on any mount or verification error.
+unsafe fn isolate_mount_ns_dns(netns_name: &str) -> Result<()> {
+    let resolv_source = format!("/etc/netns/{}/resolv.conf", netns_name);
+    let resolv_source_path = Path::new(&resolv_source);
+    let resolv_src_opt = match fs::symlink_metadata(resolv_source_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                anyhow::bail!(
+                    "Security violation: '{}' must be a regular non-symlink file before bind-mount",
+                    resolv_source
+                );
+            }
+            Some(resolv_source_path)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("Failed to inspect bunker resolv.conf '{}'", resolv_source)
+            });
+        }
+    };
+
+    let c_tmpfs = CString::new("tmpfs").context("CString tmpfs")?;
+    let c_sys = CString::new("/sys").context("CString /sys")?;
+    let c_stage_opts =
+        CString::new("size=256k,mode=0700").context("CString staging tmpfs options")?;
+    if libc::mount(
+        c_tmpfs.as_ptr(),
+        c_sys.as_ptr(),
+        c_tmpfs.as_ptr(),
+        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+        c_stage_opts.as_ptr().cast(),
+    ) != 0
+    {
+        let err = io::Error::last_os_error();
+        anyhow::bail!("Failed to mount staging tmpfs on '/sys': {}", err);
+    }
+    let stage_guard = DetachMountGuard::new(c_sys);
+    let stage_root = Path::new("/sys");
+
+    isolate_runtime_tree(Path::new("/run"), stage_root, true, resolv_src_opt)?;
+
+    if let Ok(meta) = fs::symlink_metadata("/var/run") {
+        if !meta.file_type().is_symlink() && meta.is_dir() {
+            let var_run_canon =
+                fs::canonicalize("/var/run").context("Failed to canonicalize '/var/run'")?;
+            if var_run_canon != Path::new("/run") {
+                isolate_runtime_tree(Path::new("/var/run"), stage_root, false, resolv_src_opt)?;
+            }
+        }
+    }
+
+    drop(stage_guard);
+
+    for stub in ["/run/nscd", "/run/avahi-daemon"] {
+        let stub_path = Path::new(stub);
+        if stub_path.is_dir()
+            && fs::read_dir(stub_path)
+                .with_context(|| format!("Failed to verify masked DNS dir '{}'", stub))?
+                .next()
+                .is_some()
+        {
+            anyhow::bail!(
+                "CRITICAL SECURITY FAILURE: Host DNS socket directory '{}' is not empty after private /run isolation!",
+                stub
+            );
+        }
+    }
+
+    for sock_path in [
+        "/run/systemd/resolve/io.systemd.Resolve",
+        "/run/systemd/resolve/io.systemd.Resolve.Monitor",
+    ] {
+        if path_entry_exists(Path::new(sock_path)) {
+            anyhow::bail!(
+                "CRITICAL SECURITY FAILURE: systemd-resolved socket '{}' is still visible after private /run isolation!",
+                sock_path
+            );
+        }
+    }
+
+    if let Some(resolv_src) = resolv_src_opt {
+        let etc_resolv = Path::new("/etc/resolv.conf");
+        if etc_resolv.exists() {
+            let dst_meta =
+                fs::metadata(etc_resolv).context("Failed to inspect '/etc/resolv.conf'")?;
+            let src_meta = fs::metadata(resolv_src)
+                .with_context(|| format!("Failed to inspect '{}'", resolv_source))?;
+            if dst_meta.dev() != src_meta.dev() || dst_meta.ino() != src_meta.ino() {
+                bind_mount_file_readonly(resolv_src, etc_resolv)?;
+            }
+        }
+    }
+
+    mask_host_dns_sockets()?;
     Ok(())
 }
 
@@ -2170,39 +2804,7 @@ pub fn enter_netns_and_drop_privs_with_env_file(
                 anyhow::bail!("Failed to set MS_REC | MS_PRIVATE on '/': {}", err);
             }
 
-            let resolv_source = format!("/etc/netns/{}/resolv.conf", netns_name);
-            let resolv_source_path = Path::new(&resolv_source);
-            if let Ok(resolv_meta) = fs::symlink_metadata(resolv_source_path) {
-                if resolv_meta.file_type().is_symlink() || !resolv_meta.is_file() {
-                    anyhow::bail!(
-                        "Security violation: '{}' must be a regular non-symlink file before bind-mount",
-                        resolv_source
-                    );
-                }
-                if Path::new("/etc/resolv.conf").exists() {
-                    let c_source =
-                        CString::new(resolv_source.as_str()).context("CString resolv source")?;
-                    let c_target =
-                        CString::new("/etc/resolv.conf").context("CString resolv target")?;
-                    if libc::mount(
-                        c_source.as_ptr(),
-                        c_target.as_ptr(),
-                        std::ptr::null(),
-                        libc::MS_BIND,
-                        std::ptr::null(),
-                    ) != 0
-                    {
-                        let err = std::io::Error::last_os_error();
-                        anyhow::bail!(
-                            "Failed to bind-mount '{}' over '/etc/resolv.conf': {}",
-                            resolv_source,
-                            err
-                        );
-                    }
-                }
-            }
-
-            mask_host_dns_sockets()?;
+            isolate_mount_ns_dns(netns_name)?;
         }
     }
 
@@ -4215,5 +4817,37 @@ EMPTY_VAL=
             detect_active_bunker_netns_with(&self_ns, &netns_dir),
             Some("ccc-vpn".to_string())
         );
+    }
+
+    #[test]
+    fn test_collect_existing_canonical_dirs_dedups_symlink_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TestDirGuard::new("bunker_dns_dirs");
+        let real_dir = dir.path.join("nscd");
+        let alias_dir = dir.path.join("var-run-nscd");
+        let second_dir = dir.path.join("avahi-daemon");
+        let regular_file = dir.path.join("not-a-dir");
+        let missing = dir.path.join("missing");
+
+        fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &alias_dir).unwrap();
+        fs::create_dir_all(&second_dir).unwrap();
+        fs::write(&regular_file, "file").unwrap();
+
+        let collected = collect_existing_canonical_dirs(&[
+            &alias_dir,
+            &real_dir,
+            &regular_file,
+            &missing,
+            &second_dir,
+        ])
+        .expect("collect dirs");
+
+        let expected = vec![
+            fs::canonicalize(&real_dir).unwrap(),
+            fs::canonicalize(&second_dir).unwrap(),
+        ];
+        assert_eq!(collected, expected);
     }
 }

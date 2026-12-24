@@ -12,10 +12,10 @@
   libxi,
   libxrandr,
   dbus,
-  version ? "1.1.2",
+  version ? "1.2.0",
   localTarball ? null,
   url ? "https://github.com/konkinetics/bunkerdesk/releases/download/v${version}/bunkerdesk-pro-${version}-x86_64-linux.tar.gz",
-  sha256 ? "53855ae00b6ca76b9408da9e182b6300b5e0267b1d2fab251221da09eaafbc89",
+  sha256 ? "263cf73428ace87f4b9d8b929c94c7a617d90fa0bcf6aa22d2bdd97b52bcdf86",
 }:
 
 let
@@ -87,17 +87,18 @@ stdenvNoCC.mkDerivation {
     install -Dm644 man/bunker.1 "$out/share/man/man1/bunker.1"
     install -Dm644 man/bunkerd.8 "$out/share/man/man8/bunkerd.8"
     install -Dm644 man/bunker-ui.1 "$out/share/man/man1/bunker-ui.1"
+    install -Dm644 icons/bunkerdesk.svg "$out/share/icons/hicolor/scalable/apps/bunkerdesk.svg"
 
     install -Dm644 /dev/stdin "$out/share/applications/bunkerdesk.desktop" <<'DESKTOP_ENTRY_EOF'
     [Desktop Entry]
     Name=BunkerDesk
     Comment=Zero-Trust Topological VPN & Air-Gap Isolation
     Exec=bunker-ui
-    Icon=security-high
+    Icon=bunkerdesk
     Terminal=false
     Type=Application
     Categories=Network;Security;System;
-    StartupWMClass=bunker-ui
+    StartupWMClass=bunkerdesk
     DESKTOP_ENTRY_EOF
 
     runHook postInstall
@@ -113,7 +114,7 @@ stdenvNoCC.mkDerivation {
     description = "Zero-Trust Topological VPN & Air-Gap Isolation Suite (Pro Edition Binary Bundle)";
     license = {
       fullName = "BunkerDesk EULA v2.4";
-      url = "https://github.com/konkinetics";
+      url = "https://github.com/konkinetics/bunkerdesk";
     };
     platforms = [ "x86_64-linux" ];
     mainProgram = "bunker-ui";

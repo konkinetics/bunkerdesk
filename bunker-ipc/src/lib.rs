@@ -398,6 +398,50 @@ pub struct ProcessInfo {
     pub state: ProcessState,
 }
 
+/// Maximum number of tunnel lifecycle events retained in the daemon ring buffer.
+pub const MAX_TUNNEL_EVENTS: usize = 128;
+
+/// Kind of lifecycle or recovery event observed for a bunker tunnel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TunnelEventKind {
+    /// Tunnel transitioned to the healthy up state.
+    Up,
+    /// Tunnel went down or was stopped.
+    Down,
+    /// Tunnel connectivity became degraded.
+    Degraded,
+    /// L2 self-healing refreshed degraded WireGuard endpoint.
+    L2Healed,
+    /// L3 recovery reconnected tunnel and DNS forwarder.
+    L3Reconnected,
+}
+
+impl TunnelEventKind {
+    /// Returns the canonical uppercase wire label for this tunnel event kind.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Up => "UP",
+            Self::Down => "DOWN",
+            Self::Degraded => "DEGRADED",
+            Self::L2Healed => "L2_HEALED",
+            Self::L3Reconnected => "L3_RECONNECTED",
+        }
+    }
+}
+
+/// Structured tunnel lifecycle event emitted by the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelEvent {
+    /// Unix timestamp in seconds when the event occurred.
+    pub timestamp_unix: u64,
+    /// Network namespace name associated with the event.
+    pub netns_name: String,
+    /// Classification of the tunnel event.
+    pub kind: TunnelEventKind,
+    /// Human-readable diagnostic detail for the event.
+    pub detail: String,
+}
+
 /// Network isolation mode for a bunker namespace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BunkerMode {
@@ -482,12 +526,26 @@ pub enum IpcRequest {
         /// Optional target PID; when `None`, applies to all processes in `netns`.
         pid: Option<u32>,
     },
-    /// Terminates (`SIGKILL`) a specific PID or all processes within a bunker namespace.
+    /// Terminates a specific PID or all processes within a bunker namespace gracefully (`SIGTERM` -> `SIGKILL`).
     KillTarget {
         /// Target bunker namespace name.
         netns: String,
         /// Optional target PID; when `None`, applies to all processes in `netns`.
         pid: Option<u32>,
+    },
+    /// Force-terminates (`SIGKILL`) a specific PID or all processes within a bunker namespace.
+    ForceKillTarget {
+        /// Target bunker namespace name.
+        netns: String,
+        /// Optional target PID; when `None`, applies to all processes in `netns`.
+        pid: Option<u32>,
+    },
+    /// Queries recent tunnel lifecycle events from the daemon RAM ring buffer.
+    GetEvents {
+        /// Optional namespace filter; when `None`, returns events for all namespaces.
+        netns_name: Option<String>,
+        /// Optional maximum number of most recent matching events to return.
+        limit: Option<usize>,
     },
 }
 
@@ -522,6 +580,9 @@ pub struct BunkerInstance {
     /// Whether this namespace is actively managed by `bunkerd` (vs read-only external namespace).
     #[serde(default)]
     pub is_managed: bool,
+    /// Whether the WireGuard tunnel peer is configured with a post-quantum preshared key (PSK).
+    #[serde(default)]
+    pub has_preshared_key: bool,
     /// Processes currently executing inside this bunker namespace.
     pub processes: Vec<ProcessInfo>,
 }
@@ -622,6 +683,8 @@ pub enum IpcResponse {
     OperationSuccess(String),
     /// Error description if the request failed on the daemon side.
     Error(String),
+    /// Tunnel lifecycle events returned in reply to `IpcRequest::GetEvents`.
+    Events(Vec<TunnelEvent>),
 }
 
 /// Sends a length-prefixed (4-byte Big-Endian) `bincode` message over a Unix stream.
@@ -714,6 +777,7 @@ mod tests {
             probe_target: Some(DEFAULT_PROBE_TARGET.to_string()),
             health_hint: None,
             is_managed: false,
+            has_preshared_key: false,
             processes: vec![ProcessInfo {
                 pid: 4242,
                 comm: "firefox".to_string(),
@@ -735,6 +799,7 @@ mod tests {
             probe_target: Some(DEFAULT_PROBE_TARGET.to_string()),
             health_hint: None,
             is_managed: false,
+            has_preshared_key: false,
             processes: Vec::new(),
         };
 
@@ -945,6 +1010,7 @@ mod tests {
             },
             health_hint: None,
             is_managed: false,
+            has_preshared_key: false,
             processes: Vec::new(),
         }
     }
@@ -1178,5 +1244,70 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&test_root);
+    }
+
+    #[test]
+    fn test_tunnel_event_roundtrip_and_labels() {
+        let cases = [
+            (TunnelEventKind::Up, "UP"),
+            (TunnelEventKind::Down, "DOWN"),
+            (TunnelEventKind::Degraded, "DEGRADED"),
+            (TunnelEventKind::L2Healed, "L2_HEALED"),
+            (TunnelEventKind::L3Reconnected, "L3_RECONNECTED"),
+        ];
+
+        for (kind, expected_label) in cases {
+            assert_eq!(kind.as_str(), expected_label);
+
+            let event = TunnelEvent {
+                timestamp_unix: 1_766_390_400,
+                netns_name: "vpn-alpha".to_string(),
+                kind,
+                detail: format!("transitioned to {}", expected_label),
+            };
+
+            let encoded = bincode::serialize(&event).expect("serialize TunnelEvent");
+            let decoded: TunnelEvent =
+                bincode::deserialize(&encoded).expect("deserialize TunnelEvent");
+            assert_eq!(decoded, event);
+        }
+
+        assert_eq!(MAX_TUNNEL_EVENTS, 128);
+
+        let force_kill = IpcRequest::ForceKillTarget {
+            netns: "vpn-alpha".to_string(),
+            pid: Some(4242),
+        };
+        let encoded_fk = bincode::serialize(&force_kill).expect("serialize ForceKillTarget");
+        let decoded_fk: IpcRequest =
+            bincode::deserialize(&encoded_fk).expect("deserialize ForceKillTarget");
+        assert_eq!(decoded_fk, force_kill);
+
+        let get_events = IpcRequest::GetEvents {
+            netns_name: Some("vpn-alpha".to_string()),
+            limit: Some(10),
+        };
+        let encoded_ge = bincode::serialize(&get_events).expect("serialize GetEvents");
+        let decoded_ge: IpcRequest =
+            bincode::deserialize(&encoded_ge).expect("deserialize GetEvents");
+        assert_eq!(decoded_ge, get_events);
+
+        let events_resp = IpcResponse::Events(vec![TunnelEvent {
+            timestamp_unix: 1_766_390_401,
+            netns_name: "vpn-alpha".to_string(),
+            kind: TunnelEventKind::L2Healed,
+            detail: "endpoint refreshed".to_string(),
+        }]);
+        let encoded_resp = bincode::serialize(&events_resp).expect("serialize IpcResponse::Events");
+        let decoded_resp: IpcResponse =
+            bincode::deserialize(&encoded_resp).expect("deserialize IpcResponse::Events");
+        assert_eq!(decoded_resp, events_resp);
+
+        let mut inst = make_instance("vpn-pq", true, true, false, true);
+        inst.has_preshared_key = true;
+        let encoded_inst = bincode::serialize(&inst).expect("serialize BunkerInstance");
+        let decoded_inst: BunkerInstance =
+            bincode::deserialize(&encoded_inst).expect("deserialize BunkerInstance");
+        assert!(decoded_inst.has_preshared_key);
     }
 }

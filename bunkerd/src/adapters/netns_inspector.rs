@@ -320,6 +320,7 @@ pub fn inspect_single_netns(
                 probe_target: Some(probe_target),
                 health_hint: None,
                 is_managed: false,
+                has_preshared_key: false,
                 processes: Vec::new(),
             });
         }
@@ -390,6 +391,7 @@ pub fn inspect_single_netns(
         },
         health_hint: None,
         is_managed: false,
+        has_preshared_key: false,
         processes: Vec::new(),
     })
 }

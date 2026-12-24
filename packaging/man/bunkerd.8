@@ -1,77 +1,51 @@
-.\" BunkerDesk daemon manual page (v1.1.2)
-.TH BUNKERD 8 "December 2026" "BunkerDesk 1.1.2" "System Administration"
+.\" BunkerDesk Daemon manual page (v1.2.0)
+.TH BUNKERD 8 "December 2026" "BunkerDesk 1.2.0" "System Manager's Manual"
 .SH NAME
-bunkerd \- BunkerDesk Topological Network Isolation Daemon
+bunkerd \- BunkerDesk Network Namespace & WireGuard Orchestration Daemon
 .SH SYNOPSIS
 .B bunkerd
 [\fB\-\-once\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR]
 .SH DESCRIPTION
 .B bunkerd
-is the least-privilege system daemon for BunkerDesk. Started early at boot
-(\fBAfter=systemd\-tmpfiles\-setup.service\fR, \fBBefore=display\-manager.service\fR),
-it orchestrates Linux kernel network namespaces (\fI/run/netns/<name>\fR), IPv4-only
-WireGuard interfaces (with IPv6 disabled inside each namespace and zero-trace key
-streaming over \fIstdin\fR), per-namespace DNS configuration
-(\fI/etc/netns/<name>/resolv.conf\fR) backed by an in-namespace UDP/TCP DNS forwarder on
-\fB127.0.0.53:53\fR, event-driven Netlink monitoring, and \fI/proc\fR namespace-inode
-process inspection and signaling (\fBSIGSTOP\fR, \fBSIGCONT\fR, \fBSIGKILL\fR).
-.PP
-To preserve a strict Zero-Trust boundary,
-.B bunkerd
-never spawns arbitrary user applications. It binds a group-accessible Unix domain socket
-at \fI/run/bunkerdesk/daemon.sock\fR (mode \fB0660\fR, directory \fB0750\fR) protected by
-an exclusive
+is the least-privilege system daemon for BunkerDesk, supervised under
+.BR systemd (1)
+(\fIbunkerd.service\fR), \fBrunit\fR (\fI/etc/sv/bunkerd\fR), or \fBSysVinit\fR
+(\fI/etc/init.d/bunkerd\fR). It listens on a group-restricted Unix Domain Socket
+(\fI/run/bunkerdesk/daemon.sock\fR, mode \fB0660\fR, guarded by an exclusive
 .BR flock (2)
-guard (\fIdaemon.sock.lock\fR) and active-listener check.
-.SH TUNNEL RESILIENCE
-.TP
-.B L1 \- Topological Fail-Closed Kill-Switch
-Each bunker namespace contains only loopback (\fBlo\fR) and its virtual \fBwg_*\fR
-interface. If a VPN peer drops, processes have no physical NIC or fallback route to leak onto.
-.TP
-.B L2 \- Fast Stabilization & Exponential-Backoff Self-Healing
-After daemon startup, wake from sleep, \fBUpBunker\fR, or tunnel degradation,
+lock) to provision IPv4-only WireGuard tunnels (with in-bunker DNS forwarders on
+\fB127.0.0.53:53\fR and \fB[PQ\-PSK]\fR preshared-key detection) and offline Air-Gap
+(\fBlo\fR-only) namespaces under \fI/run/netns/\fR.
+.PP
 .B bunkerd
-runs a fast stabilization poll (\fB6 x 3s\fR) before returning to low-power idle polling
-(\fB30s\fR / \fB3600s\fR), automatically re-resolving and refreshing degraded WireGuard
-endpoints with exponential backoff (\fB5s \-> 15s \-> 30s \-> 60s\fR).
-.TP
-.B L3 \- Zero-Downtime Reconnect & Volatile RAM Registry
-Manual \fBReconnectBunker\fR requests (\fBbunker reconnect\fR) refresh peer endpoints and
-restart the in-bunker DNS forwarder in place without closing active applications.
-Non-secret metadata for managed tunnels is persisted across daemon restarts in volatile
-RAM storage (\fI/run/bunkerdesk/managed_tunnels.bin\fR, mode \fB0600\fR).
+maintains a 128-entry RAM-only FIFO lifecycle ring buffer (queried via \fBbunker events\fR
+with zero disk writes), inspects \fI/proc\fR namespace inodes, and delivers process signals
+(\fBSIGSTOP\fR, \fBSIGCONT\fR, and two-stage graceful \fBSIGTERM\fR \-> 3s \-> \fBSIGKILL\fR
+termination). To avoid exposing a privilege-escalation surface, \fBbunkerd\fR never spawns
+arbitrary user applications.
 .SH OPTIONS
 .TP
 .B \-\-once
-Serve a single IPC request and exit cleanly (used for automated diagnostics and tests).
+Serve a single IPC request and exit cleanly (used for diagnostics and tests).
 .TP
 .B \-h, \-\-help
-Print usage, required Linux capabilities, and runtime paths and exit.
+Print usage, required capabilities, and runtime paths and exit.
 .TP
 .B \-V, \-\-version
 Print version information and exit.
-.SH CAPABILITIES
-When run by
-.BR systemd (1)
-as the unprivileged \fBbunkerdesk\fR user and group,
-.B bunkerd
-operates with \fBNoNewPrivileges=true\fR, \fBPrivateMounts=no\fR (required so
-\fI/run/netns/<name>\fR mounts propagate to the host mount namespace), and ambient Linux
-capabilities:
-.BR CAP_NET_BIND_SERVICE ,
-.BR CAP_NET_ADMIN ,
-.BR CAP_NET_RAW ,
-.BR CAP_SYS_ADMIN ,
-.BR CAP_SYS_PTRACE ,
-and
-.BR CAP_KILL .
-.SH SYSTEMD SERVICE ISOLATION
-Any background system daemon (for example \fBmonerod\fR, \fBsnowflake\-proxy\fR,
-\fBtransmission\-daemon\fR, or \fBlibp2p\-relay\fR) can be locked permanently into a
-headless bunker namespace using six standard
-.BR systemd.service (5)
-directives:
+.SH CAPABILITIES & PRIVILEGE BOUNDARY
+Runs as the unprivileged \fBbunkerdesk\fR system user with \fBNoNewPrivileges=true\fR
+(or \fBsetpriv \-\-no\-new\-privs\fR under \fBrunit\fR and \fBSysVinit\fR), retaining only
+\fBCAP_NET_BIND_SERVICE\fR, \fBCAP_NET_ADMIN\fR, \fBCAP_NET_RAW\fR, \fBCAP_SYS_ADMIN\fR,
+\fBCAP_SYS_PTRACE\fR, and \fBCAP_KILL\fR.
+.SH 3-TIER TUNNEL RESILIENCE
+Enforces L1 topological fail-closed routing (only \fBlo\fR and \fBwg_*\fR exist inside a
+bunker), L2 fast stabilization (\fB6x3s\fR probes) with exponential backoff endpoint
+self-healing (\fBL2_HEALED\fR), and L3 live endpoint re-resolution (\fBbunker reconnect\fR,
+\fBL3_RECONNECTED\fR) backed by a volatile RAM-only tunnel registry.
+.SH CONFINING SYSTEMD SERVICES
+Bind background \fBsystemd\fR daemons to a headless bunker (or use 1-line
+\fBservices.bunkerdesk.confinedServices\fR on NixOS) with a 7-line drop-in:
 .PP
 .nf
 [Unit]
@@ -80,10 +54,17 @@ After=bunkerdesk\-tunnel\-vpn\-relay.service
 
 [Service]
 NetworkNamespacePath=/run/netns/vpn\-relay
-BindReadOnlyPaths=/etc/netns/vpn\-relay/resolv.conf:/etc/resolv.conf
-InaccessiblePaths=\-/run/nscd/socket \-/var/run/nscd/socket \-/run/systemd/resolve/io.systemd.Resolve \-/run/systemd/resolve/io.systemd.Resolve.Monitor \-/run/avahi\-daemon/socket
+TemporaryFileSystem=/run/systemd/resolve:ro,mode=0755
+BindReadOnlyPaths=/etc/netns/vpn\-relay/resolv.conf:/etc/resolv.conf \-/etc/netns/vpn\-relay/resolv.conf:/run/systemd/resolve/stub\-resolv.conf \-/etc/netns/vpn\-relay/resolv.conf:/run/systemd/resolve/resolv.conf
+InaccessiblePaths=\-/run/nscd \-/var/run/nscd \-/run/avahi\-daemon
 NoNewPrivileges=true
 .fi
+.PP
+If the host runs
+.B nscd.service
+with \fBRuntimeDirectory=nscd\fR, set \fBRuntimeDirectoryPreserve=yes\fR via a drop-in on
+\fBnscd.service\fR (applied automatically by the NixOS module) so host daemon restarts
+do not detach \fBInaccessiblePaths=\-/run/nscd\fR.
 .SH ENVIRONMENT
 .TP
 .B BUNKER_SOCKET
@@ -100,6 +81,9 @@ and
 Exclusive
 .BR flock (2)
 single-instance lock file.
+.TP
+.I /run/bunkerdesk/bunkerd.pid
+PID file created when supervised under SysVinit (\fI/etc/init.d/bunkerd\fR).
 .TP
 .I /run/bunkerdesk/managed_tunnels.bin
 Volatile RAM-only (\fB0600\fR) managed tunnel registry (contains zero cryptographic keys).

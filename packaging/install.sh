@@ -8,7 +8,7 @@ usage() {
   cat <<'EOF'
 Usage: sudo ./install.sh [OPTIONS]
 
-Install BunkerDesk binaries, service supervisor unit (systemd or runit),
+Install BunkerDesk binaries, service supervisor unit (systemd, runit, or SysVinit),
 sysusers/tmpfiles, sudoers gateway, man pages, and documentation onto a
 standard FHS Linux distribution.
 
@@ -197,6 +197,10 @@ SERVICE_SRC="$(find_asset_file "bunkerd.service" \
   "$SCRIPT_DIR/bunkerd.service" \
   "$SCRIPT_DIR/../packaging/systemd/bunkerd.service" || true)"
 
+INITD_SRC="$(find_asset_file "bunkerd.init" \
+  "$SCRIPT_DIR/init.d/bunkerd" \
+  "$SCRIPT_DIR/../packaging/init.d/bunkerd" || true)"
+
 # 1. Create bunkerdesk group & system user idempotently
 if [[ -d /etc/sysusers.d ]] || command -v systemd-sysusers >/dev/null 2>&1; then
   mkdir -p /etc/sysusers.d
@@ -357,25 +361,39 @@ EOF
 elif command -v sv >/dev/null 2>&1 && [[ -d /etc/sv ]]; then
   ensure_runtime_dirs
   setup_runit_service
+elif [[ -d /etc/init.d && -n "$INITD_SRC" ]]; then
+  ensure_runtime_dirs
+  sed "s|/usr/bin/bunkerd|$PREFIX/bin/bunkerd|g" "$INITD_SRC" > /etc/init.d/bunkerd
+  chmod 0755 /etc/init.d/bunkerd
+  if command -v update-rc.d >/dev/null 2>&1; then update-rc.d bunkerd defaults >/dev/null 2>&1 || true
+  elif command -v chkconfig >/dev/null 2>&1; then chkconfig --add bunkerd >/dev/null 2>&1 || true; fi
+  /etc/init.d/bunkerd restart
 else
   ensure_runtime_dirs
-  echo "Warning: neither active systemd nor runit (/etc/sv + sv) was detected." >&2
+  echo "Warning: no active systemd, runit (/etc/sv + sv), or SysVinit (/etc/init.d) was detected." >&2
   echo "Start '$PREFIX/bin/bunkerd' under your system service supervisor." >&2
 fi
 
 # 7. Desktop launcher & optional autostart for bunker-ui
 if [[ -n "$BUNKER_UI_BIN" ]]; then
+  ICON_SRC="$(find_asset_file "bunkerdesk.svg" \
+    "$SCRIPT_DIR/icons/bunkerdesk.svg" \
+    "$SCRIPT_DIR/bunkerdesk.svg" \
+    "$SCRIPT_DIR/../packaging/icons/bunkerdesk.svg" || true)"
+  if [[ -n "$ICON_SRC" ]]; then
+    install -Dm 0644 "$ICON_SRC" "$PREFIX/share/icons/hicolor/scalable/apps/bunkerdesk.svg"
+  fi
   mkdir -p "$PREFIX/share/applications"
   cat <<EOF > "$PREFIX/share/applications/bunkerdesk.desktop"
 [Desktop Entry]
 Name=BunkerDesk
 Comment=Zero-Trust Topological VPN & Air-Gap Isolation
 Exec=$PREFIX/bin/bunker-ui
-Icon=security-high
+Icon=bunkerdesk
 Terminal=false
 Type=Application
 Categories=Network;Security;System;
-StartupWMClass=bunker-ui
+StartupWMClass=bunkerdesk
 EOF
   chmod 0644 "$PREFIX/share/applications/bunkerdesk.desktop"
 
@@ -386,11 +404,11 @@ EOF
 Name=BunkerDesk
 Comment=Zero-Trust Topological VPN & Air-Gap Isolation
 Exec=$PREFIX/bin/bunker-ui --tray
-Icon=security-high
+Icon=bunkerdesk
 Terminal=false
 Type=Application
 Categories=Network;Security;System;
-StartupWMClass=bunker-ui
+StartupWMClass=bunkerdesk
 EOF
     chmod 0644 /etc/xdg/autostart/bunkerdesk-ui.desktop
   fi

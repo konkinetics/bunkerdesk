@@ -9,9 +9,10 @@
 use crate::adapters::dns_forwarder::{
     start_dns_forwarder, stop_dns_forwarder, validate_upstream_dns_ipv4,
 };
+use crate::adapters::event_log::record_tunnel_event;
 use anyhow::{Context, Result};
 pub use bunker_ipc::resolve_endpoint_to_ipv4;
-use bunker_ipc::{BunkerInstance, BunkerMode, BunkerUpRequest};
+use bunker_ipc::{BunkerInstance, BunkerMode, BunkerUpRequest, TunnelEventKind};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -31,6 +32,8 @@ pub(crate) struct PersistedManagedTunnel {
     pub peer_public_key: String,
     pub persistent_keepalive: u16,
     pub dns_ipv4: String,
+    #[serde(default)]
+    pub has_preshared_key: bool,
 }
 
 /// In-memory metadata for a WireGuard tunnel actively managed by `bunkerd`.
@@ -44,6 +47,7 @@ pub(crate) struct ManagedTunnelEntry {
     pub peer_public_key: String,
     pub persistent_keepalive: u16,
     pub dns_ipv4: String,
+    pub has_preshared_key: bool,
     pub consecutive_failures: u32,
     pub heal_attempts: u32,
     pub next_retry_at: Option<Instant>,
@@ -52,9 +56,93 @@ pub(crate) struct ManagedTunnelEntry {
 
 static MANAGED_TUNNELS: OnceLock<Mutex<HashMap<String, ManagedTunnelEntry>>> = OnceLock::new();
 static MANAGED_REGISTRY_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static PSK_CACHE: OnceLock<Mutex<HashMap<(String, String), bool>>> = OnceLock::new();
 
 fn managed_registry() -> &'static Mutex<HashMap<String, ManagedTunnelEntry>> {
     MANAGED_TUNNELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn psk_cache() -> &'static Mutex<HashMap<(String, String), bool>> {
+    PSK_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn prune_psk_cache_for_netns(netns_name: &str) {
+    if let Ok(mut guard) = psk_cache().lock() {
+        guard.retain(|(ns, _), _| ns != netns_name);
+    }
+}
+
+/// Returns `true` if `wg show <iface>` output indicates a configured preshared key.
+///
+/// Strictly parses human-readable `wg show <iface>` output (which redacts secret bytes
+/// as `(hidden)`); callers must never invoke `wg show dump` or `preshared-keys`.
+pub(crate) fn parse_wg_show_has_psk(out: &str) -> bool {
+    out.lines()
+        .any(|line| line.trim().starts_with("preshared key:"))
+}
+
+fn query_wg_show_output(netns: &str, iface: &str) -> Option<String> {
+    if validate_identifier("netns_name", netns).is_err()
+        || validate_identifier("interface_name", iface).is_err()
+    {
+        return None;
+    }
+    let output = Command::new("ip")
+        .args(["netns", "exec", netns, "wg", "show", iface])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn tunnel_has_preshared_key_with<F>(
+    netns: &str,
+    iface: &str,
+    registry: &HashMap<String, ManagedTunnelEntry>,
+    cache: &mut HashMap<(String, String), bool>,
+    probe_fn: F,
+) -> bool
+where
+    F: FnOnce(&str, &str) -> Option<String>,
+{
+    if let Some(entry) = registry.get(netns) {
+        return entry.has_preshared_key;
+    }
+    let key = (netns.to_string(), iface.to_string());
+    if let Some(&cached) = cache.get(&key) {
+        return cached;
+    }
+    let detected = probe_fn(netns, iface).is_some_and(|out| parse_wg_show_has_psk(&out));
+    cache.insert(key, detected);
+    detected
+}
+
+/// Reports whether a WireGuard tunnel peer has a post-quantum preshared key (PSK) configured.
+///
+/// Returns `false` for Air-Gapped or inactive namespaces. Managed tunnels are answered in O(1)
+/// from the in-memory registry; unmanaged external tunnels are probed once via
+/// `ip netns exec <netns> wg show <iface>` and cached per `(netns, iface)`.
+pub fn tunnel_has_preshared_key(
+    netns: &str,
+    iface: &str,
+    is_air_gapped: bool,
+    netns_exists: bool,
+    iface_exists: bool,
+) -> bool {
+    if is_air_gapped || !netns_exists || !iface_exists {
+        return false;
+    }
+    let Ok(reg) = managed_registry().lock() else {
+        return false;
+    };
+    let Ok(mut cache) = psk_cache().lock() else {
+        return false;
+    };
+    tunnel_has_preshared_key_with(netns, iface, &reg, &mut cache, query_wg_show_output)
 }
 
 fn managed_registry_path_store() -> &'static Mutex<Option<PathBuf>> {
@@ -132,6 +220,7 @@ pub(crate) fn save_persisted_registry(
                     peer_public_key: v.peer_public_key.clone(),
                     persistent_keepalive: v.persistent_keepalive,
                     dns_ipv4: v.dns_ipv4.clone(),
+                    has_preshared_key: v.has_preshared_key,
                 },
             )
         })
@@ -190,6 +279,7 @@ fn save_persisted_registry_if_configured(registry: &HashMap<String, ManagedTunne
 }
 
 fn register_managed_tunnel(netns_name: &str, entry: ManagedTunnelEntry) {
+    prune_psk_cache_for_netns(netns_name);
     let snapshot = if let Ok(mut guard) = managed_registry().lock() {
         guard.insert(netns_name.to_string(), entry);
         Some(guard.clone())
@@ -202,6 +292,7 @@ fn register_managed_tunnel(netns_name: &str, entry: ManagedTunnelEntry) {
 }
 
 fn unregister_managed_tunnel(netns_name: &str) {
+    prune_psk_cache_for_netns(netns_name);
     let snapshot = if let Ok(mut guard) = managed_registry().lock() {
         guard.remove(netns_name);
         Some(guard.clone())
@@ -280,6 +371,7 @@ pub(crate) fn restore_managed_tunnels_from_path_with<F>(
                 peer_public_key: item.peer_public_key,
                 persistent_keepalive: item.persistent_keepalive,
                 dns_ipv4: item.dns_ipv4,
+                has_preshared_key: item.has_preshared_key,
                 consecutive_failures: 0,
                 heal_attempts: 0,
                 next_retry_at: None,
@@ -386,7 +478,24 @@ pub(crate) fn evaluate_and_heal_registry_with<F>(
 
             if entry.consecutive_failures >= 2 && due {
                 entry.heal_attempts = entry.heal_attempts.saturating_add(1);
+                if entry.consecutive_failures == 2 && entry.heal_attempts == 1 {
+                    record_tunnel_event(
+                        &inst.netns_name,
+                        TunnelEventKind::Degraded,
+                        "Tunnel unreachable for 2 consecutive checks; starting L2 self-heal",
+                    );
+                }
                 let heal_res = heal_fn(&inst.netns_name, entry);
+                if heal_res.is_ok() {
+                    record_tunnel_event(
+                        &inst.netns_name,
+                        TunnelEventKind::L2Healed,
+                        format!(
+                            "L2 self-healing refreshed endpoint (attempt {})",
+                            entry.heal_attempts
+                        ),
+                    );
+                }
                 entry.next_retry_at = Some(now + compute_heal_backoff(entry.heal_attempts));
 
                 entry.last_hint = if entry.heal_attempts >= 3 {
@@ -465,6 +574,15 @@ pub fn reconnect_bunker(netns_name: &str) -> Result<String> {
         }
     }
 
+    record_tunnel_event(
+        netns_name,
+        TunnelEventKind::L3Reconnected,
+        format!(
+            "Reconnected via '{}' (endpoint: {})",
+            entry.interface_name, resolved_endpoint
+        ),
+    );
+
     Ok(format!(
         "Bunker '{}' reconnected via '{}' (endpoint: {})",
         netns_name, entry.interface_name, resolved_endpoint
@@ -519,6 +637,23 @@ fn reject_symlink_if_present(path: &Path, label: &str) -> Result<bool> {
     }
 }
 
+fn write_resolv_conf_in_place(p: &Path, path: &str, content: &str) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(p)
+        .with_context(|| format!("Failed to open {} with O_NOFOLLOW", path))?;
+    file.write_all(content.as_bytes())
+        .with_context(|| format!("Failed to write {}", path))?;
+    file.sync_all()
+        .with_context(|| format!("Failed to sync {}", path))?;
+    let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o644));
+    Ok(())
+}
+
 fn write_resolv_conf_safe(path: &str, content: &str) -> Result<()> {
     let p = Path::new(path);
     match fs::symlink_metadata(p) {
@@ -534,19 +669,50 @@ fn write_resolv_conf_safe(path: &str, content: &str) -> Result<()> {
         Err(e) => return Err(e).with_context(|| format!("Failed to inspect {:?}", p)),
     }
 
-    let mut file = OpenOptions::new()
+    let parent = p
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_path = parent.join(format!(".resolv.conf.tmp.{}", std::process::id()));
+
+    let mut file = match OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o644)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(p)
-        .with_context(|| format!("Failed to open {} with O_NOFOLLOW", path))?;
-    file.write_all(content.as_bytes())
-        .with_context(|| format!("Failed to write {}", path))?;
-    file.sync_all()
-        .with_context(|| format!("Failed to sync {}", path))?;
-    let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o644));
+        .open(&tmp_path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return write_resolv_conf_in_place(p, path, content);
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("Failed to create temp resolv.conf {:?}", tmp_path));
+        }
+    };
+
+    if let Err(e) = (|| -> Result<()> {
+        file.write_all(content.as_bytes())
+            .with_context(|| format!("Failed to write temp resolv.conf {:?}", tmp_path))?;
+        file.sync_all()
+            .with_context(|| format!("Failed to sync temp resolv.conf {:?}", tmp_path))?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644))
+            .with_context(|| format!("Failed to chmod temp resolv.conf {:?}", tmp_path))?;
+        Ok(())
+    })() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(file);
+
+    if let Err(e) = fs::rename(&tmp_path, p) {
+        let _ = fs::remove_file(&tmp_path);
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            return write_resolv_conf_in_place(p, path, content);
+        }
+        return Err(e).with_context(|| format!("Failed to rename {:?} onto {:?}", tmp_path, p));
+    }
     Ok(())
 }
 
@@ -621,6 +787,7 @@ fn prepare_isolated_netns(netns_name: &str) -> Result<String> {
         fs::create_dir_all(&netns_etc)
             .with_context(|| format!("Failed to create directory {}", netns_etc))?;
     }
+    let _ = fs::set_permissions(&netns_etc, fs::Permissions::from_mode(0o755));
 
     let resolv_path = format!("{}/resolv.conf", netns_etc);
     reject_symlink_if_present(Path::new(&resolv_path), "netns resolv.conf")?;
@@ -707,6 +874,11 @@ pub fn bring_up_bunker(req: &BunkerUpRequest) -> Result<String> {
             )?;
 
             unregister_managed_tunnel(&req.netns_name);
+            record_tunnel_event(
+                &req.netns_name,
+                TunnelEventKind::Up,
+                "Air-Gapped bunker is UP (lo-only)",
+            );
 
             return Ok(format!(
                 "Bunker '{}' ({}) is UP in Air-Gapped mode (lo-only, no external network)",
@@ -852,6 +1024,11 @@ pub fn bring_up_bunker(req: &BunkerUpRequest) -> Result<String> {
         Some("Waiting for host DNS to resolve endpoint; L2 self-healing queued.".to_string())
     };
 
+    let has_preshared_key = wg_config
+        .preshared_key
+        .as_ref()
+        .is_some_and(|k| !k.trim().is_empty());
+
     register_managed_tunnel(
         &req.netns_name,
         ManagedTunnelEntry {
@@ -860,6 +1037,7 @@ pub fn bring_up_bunker(req: &BunkerUpRequest) -> Result<String> {
             peer_public_key: wg_config.peer_public_key.clone(),
             persistent_keepalive: wg_config.persistent_keepalive,
             dns_ipv4: wg_config.dns_ipv4.clone(),
+            has_preshared_key,
             consecutive_failures: 0,
             heal_attempts: 0,
             next_retry_at: None,
@@ -873,6 +1051,14 @@ pub fn bring_up_bunker(req: &BunkerUpRequest) -> Result<String> {
         Some(resolved) => format!("{} [{}]", wg_config.endpoint, resolved),
         None => format!("{} [deferred: offline DNS]", wg_config.endpoint),
     };
+    record_tunnel_event(
+        &req.netns_name,
+        TunnelEventKind::Up,
+        format!(
+            "WireGuard interface '{}' is UP (endpoint: {})",
+            req.interface_name, endpoint_display
+        ),
+    );
     Ok(format!(
         "Bunker '{}' ({}) is UP with interface '{}' (IP: {}/32, DNS: {}, Endpoint: {})",
         req.netns_name,
@@ -1039,10 +1225,15 @@ pub fn tear_down_bunker(netns_name: &str) -> Result<String> {
         ));
     }
 
-    let _ = crate::adapters::proc_inspector::signal_bunker_target(netns_name, None, libc::SIGKILL);
+    let _ = crate::adapters::proc_inspector::terminate_bunker_target(netns_name, None, false);
 
     run_cmd("ip", &["netns", "del", netns_name])?;
     cleanup_netns_etc_dir(Path::new("/etc/netns"), netns_name)?;
+    record_tunnel_event(
+        netns_name,
+        TunnelEventKind::Down,
+        "Bunker namespace torn down cleanly",
+    );
     Ok(format!(
         "Bunker namespace '{}' has been torn down cleanly.",
         netns_name
@@ -1190,6 +1381,7 @@ mod tests {
             probe_target: Some("9.9.9.10".to_string()),
             health_hint: None,
             is_managed: false,
+            has_preshared_key: false,
             processes: Vec::new(),
         }
     }
@@ -1201,10 +1393,107 @@ mod tests {
             peer_public_key: "test-peer-key".to_string(),
             persistent_keepalive: 15,
             dns_ipv4: "10.128.0.1".to_string(),
+            has_preshared_key: false,
             consecutive_failures: 0,
             heal_attempts: 0,
             next_retry_at: None,
             last_hint: None,
+        }
+    }
+
+    #[test]
+    fn test_parse_wg_show_has_psk() {
+        let with_psk = "\
+interface: wg_vpn
+  public key: abc=
+  private key: (hidden)
+  listening port: 51820
+
+peer: def=
+  preshared key: (hidden)
+  endpoint: 198.51.100.1:51820
+";
+        assert!(parse_wg_show_has_psk(with_psk));
+
+        let without_psk = "\
+interface: wg_vpn
+  public key: abc=
+  private key: (hidden)
+
+peer: def=
+  endpoint: 198.51.100.1:51820
+";
+        assert!(!parse_wg_show_has_psk(without_psk));
+        assert!(!parse_wg_show_has_psk(""));
+    }
+
+    #[test]
+    fn test_tunnel_has_preshared_key_with_registry_and_cache() {
+        let mut registry = HashMap::new();
+        let mut entry = make_test_entry("wg_managed");
+        entry.has_preshared_key = true;
+        registry.insert("vpn-managed".to_string(), entry);
+
+        let mut cache = HashMap::new();
+        let mut probe_calls = 0usize;
+
+        // Air-gapped and inactive tunnels return false immediately via tunnel_has_preshared_key.
+        assert!(!tunnel_has_preshared_key("vault", "lo", true, true, true));
+        assert!(!tunnel_has_preshared_key(
+            "vpn-ext", "wg_ext", false, false, true
+        ));
+        assert!(!tunnel_has_preshared_key(
+            "vpn-ext", "wg_ext", false, true, false
+        ));
+
+        // Managed tunnel resolves O(1) from registry without probing.
+        assert!(tunnel_has_preshared_key_with(
+            "vpn-managed",
+            "wg_managed",
+            &registry,
+            &mut cache,
+            |_, _| {
+                probe_calls += 1;
+                None
+            }
+        ));
+        assert_eq!(probe_calls, 0);
+
+        // Unmanaged tunnel probes once and caches result.
+        assert!(tunnel_has_preshared_key_with(
+            "vpn-ext",
+            "wg_ext",
+            &registry,
+            &mut cache,
+            |_, _| {
+                probe_calls += 1;
+                Some("peer: x\n  preshared key: (hidden)\n".to_string())
+            }
+        ));
+        assert!(tunnel_has_preshared_key_with(
+            "vpn-ext",
+            "wg_ext",
+            &registry,
+            &mut cache,
+            |_, _| {
+                probe_calls += 1;
+                None
+            }
+        ));
+        assert_eq!(probe_calls, 1);
+
+        // Pruning global cache removes only matching namespace entries.
+        {
+            let mut global_cache = psk_cache().lock().unwrap();
+            global_cache.insert(("vpn-prune-a".to_string(), "wg_a".to_string()), true);
+            global_cache.insert(("vpn-prune-b".to_string(), "wg_b".to_string()), true);
+        }
+        prune_psk_cache_for_netns("vpn-prune-a");
+        {
+            let mut global_cache = psk_cache().lock().unwrap();
+            assert!(!global_cache.contains_key(&("vpn-prune-a".to_string(), "wg_a".to_string())));
+            assert!(global_cache.contains_key(&("vpn-prune-b".to_string(), "wg_b".to_string())));
+            global_cache.remove(&("vpn-prune-b".to_string(), "wg_b".to_string()));
         }
     }
 
@@ -1376,6 +1665,56 @@ mod tests {
         let err = save_persisted_registry(&symlink_path, &restored)
             .expect_err("Symlinked volatile registry must be rejected");
         assert!(err.to_string().contains("symlink"));
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_write_resolv_conf_safe_replaces_0775_with_0644_and_rejects_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let base_dir =
+            std::env::temp_dir().join(format!("bunker-resolv-safe-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).unwrap();
+
+        let resolv_path = base_dir.join("resolv.conf");
+        fs::write(&resolv_path, "nameserver 8.8.8.8\n").unwrap();
+        fs::set_permissions(&resolv_path, fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&resolv_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o775
+        );
+
+        write_resolv_conf_safe(resolv_path.to_str().unwrap(), "nameserver 1.1.1.1\n")
+            .expect("atomic resolv.conf replacement must succeed");
+        assert_eq!(
+            fs::read_to_string(&resolv_path).unwrap(),
+            "nameserver 1.1.1.1\n"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&resolv_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        let tmp_sibling = base_dir.join(format!(".resolv.conf.tmp.{}", std::process::id()));
+        assert!(!tmp_sibling.exists());
+
+        let target_file = base_dir.join("target.conf");
+        fs::write(&target_file, "keep-me\n").unwrap();
+        let link_path = base_dir.join("resolv.link");
+        symlink(&target_file, &link_path).unwrap();
+        let err = write_resolv_conf_safe(link_path.to_str().unwrap(), "nameserver 9.9.9.9\n")
+            .expect_err("symlink resolv.conf must be rejected");
+        assert!(err.to_string().contains("symlink"));
+        assert_eq!(fs::read_to_string(&target_file).unwrap(), "keep-me\n");
 
         let _ = fs::remove_dir_all(&base_dir);
     }

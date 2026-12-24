@@ -356,6 +356,29 @@ pub fn format_unix_datetime_local(unix_secs: u64) -> String {
     format_unix_datetime_local_with_style(unix_secs, detect_system_time_style())
 }
 
+/// Formats a Unix timestamp (seconds) with seconds precision in the local timezone using `style`.
+///
+/// Returns `"—"` when `unix_secs == 0` or out of range.
+pub fn format_unix_datetime_hms_local_with_style(
+    unix_secs: u64,
+    style: RegionalTimeStyle,
+) -> String {
+    if unix_secs == 0 {
+        return "—".to_string();
+    }
+    let Some(dt) = unix_secs_to_local_parts(unix_secs) else {
+        return "—".to_string();
+    };
+    let date = format_date_parts_with_style(dt.year, dt.month, dt.day, style);
+    let time = format_hms_with_style(dt.hour, dt.min, dt.sec, style);
+    format!("{} {}", date, time)
+}
+
+/// Formats a Unix timestamp (seconds) with seconds precision in the local timezone using the system's detected [`RegionalTimeStyle`].
+pub fn format_unix_datetime_hms_local(unix_secs: u64) -> String {
+    format_unix_datetime_hms_local_with_style(unix_secs, detect_system_time_style())
+}
+
 /// Formats the current local wall-clock time (`HH:MM:SS` or `hh:MM:SS AM/PM`) using the system's detected [`RegionalTimeStyle`].
 pub fn format_current_time_local_hms() -> String {
     let secs = SystemTime::now()
@@ -546,6 +569,12 @@ mod tests {
         };
 
         assert_eq!(format_unix_datetime_local_with_style(0, style), "—");
+        assert_eq!(format_unix_datetime_hms_local_with_style(0, style), "—");
+
+        let style_us = RegionalTimeStyle {
+            date_order: DateOrder::MdySlash,
+            clock: ClockCycle::H12AmPm,
+        };
 
         // 1_700_000_000 == 2023-11-14 22:13:20 UTC
         std::env::set_var("TZ", "UTC0");
@@ -556,6 +585,14 @@ mod tests {
         assert_eq!(
             format_unix_datetime_local_with_style(1_700_000_000, style),
             "14.11.2023 22:13"
+        );
+        assert_eq!(
+            format_unix_datetime_hms_local_with_style(1_700_000_000, style),
+            "14.11.2023 22:13:20"
+        );
+        assert_eq!(
+            format_unix_datetime_hms_local_with_style(1_700_000_000, style_us),
+            "11/14/2023 10:13:20 PM"
         );
 
         #[cfg(unix)]
@@ -568,6 +605,10 @@ mod tests {
             assert_eq!(
                 format_unix_datetime_local_with_style(1_700_000_000, style),
                 "15.11.2023 07:13"
+            );
+            assert_eq!(
+                format_unix_datetime_hms_local_with_style(1_700_000_000, style),
+                "15.11.2023 07:13:20"
             );
         }
     }

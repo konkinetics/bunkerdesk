@@ -2,6 +2,7 @@
 
 pub mod capabilities;
 pub mod dns_forwarder;
+pub mod event_log;
 pub mod netlink_events;
 pub mod netns_inspector;
 pub mod proc_inspector;

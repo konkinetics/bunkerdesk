@@ -8,7 +8,7 @@ usage() {
   cat <<'USAGE_EOF'
 Usage: sudo ./uninstall.sh [OPTIONS]
 
-Uninstall BunkerDesk binaries, service supervisor unit (systemd or runit),
+Uninstall BunkerDesk binaries, service supervisor unit (systemd, runit, or SysVinit),
 sudoers gateway, and system configs. By default, user VPN profiles, isolated
 app data, and Pro license keys (~/.config/bunkerdesk, ~/.local/state/bunkerdesk,
 ~/.local/share/bunkerdesk) are PRESERVED.
@@ -75,6 +75,10 @@ for svc_link in /var/service/bunkerd /run/runit/service/bunkerd; do
   fi
 done
 rm -rf /etc/sv/bunkerd
+if [[ -x /etc/init.d/bunkerd ]]; then /etc/init.d/bunkerd stop >/dev/null 2>&1 || true; fi
+if command -v update-rc.d >/dev/null 2>&1; then update-rc.d -f bunkerd remove >/dev/null 2>&1 || true
+elif command -v chkconfig >/dev/null 2>&1; then chkconfig --del bunkerd >/dev/null 2>&1 || true; fi
+rm -f /etc/init.d/bunkerd
 
 rm -f /etc/sudoers.d/zz-bunkerdesk /etc/sudoers.d/bunkerdesk
 rm -f /etc/bunkerdesk/gateway-ready
@@ -83,6 +87,7 @@ rm -f /etc/tmpfiles.d/bunkerdesk.conf
 rm -f /etc/sysusers.d/bunkerdesk.conf
 rm -f /etc/xdg/autostart/bunkerdesk-ui.desktop
 rm -f "$PREFIX/share/applications/bunkerdesk.desktop"
+rm -f "$PREFIX/share/icons/hicolor/scalable/apps/bunkerdesk.svg"
 
 rm -f "$PREFIX/bin/bunkerd" "$PREFIX/bin/bunker" "$PREFIX/bin/bunker-ui"
 rm -f "$PREFIX/share/man/man1/bunker.1" "$PREFIX/share/man/man1/bunker-ui.1" "$PREFIX/share/man/man8/bunkerd.8"

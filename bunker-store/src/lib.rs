@@ -10,10 +10,10 @@
 //!    mode `0600` (`rw-------`) via `std::os::unix::fs::OpenOptionsExt` to prevent unauthorized access
 //!    by other local system users.
 //! 3. **Dual Storage Security Mode (`StorageSecurityMode`):**
-//!    - `MachineBound` (default): Cryptographic secrets (`private_key`, `preshared_key`) are encrypted
+//!    - `PortableKeyfile` (default for new stores): Uses a random 32-byte key stored in
+//!      `$XDG_STATE_HOME/bunkerdesk/.vault.key` (mode `0600`), allowing transparent decryption when `$HOME` is restored.
+//!    - `MachineBound`: Cryptographic secrets (`private_key`, `preshared_key`) are encrypted
 //!      using an IETF ChaCha20 stream cipher with a 256-bit key bound to `/etc/machine-id` and UID.
-//!    - `PortableKeyfile`: Uses a random 32-byte key stored in `$XDG_STATE_HOME/bunkerdesk/.vault.key`
-//!      (mode `0600`), allowing transparent decryption when `$HOME` is restored on a reinstalled OS.
 //! 4. **Backward-Compatible Migration:** Legacy session stores found in `~/.config/BunkerDesk/sessions.json`
 //!    or `~/.config/bunkerdesk/sessions.json` are automatically detected, migrated to XDG State,
 //!    securely encrypted, saved with `0600` permissions, and removed from the legacy location.
@@ -53,10 +53,10 @@ pub enum BunkerEnvProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum StorageSecurityMode {
     /// Random 32-byte key stored in `$XDG_STATE_HOME/bunkerdesk/.vault.key` (`0600`).
-    /// Survives OS reinstallations if `$HOME` is preserved or restored from backup.
+    /// Default for new stores; survives OS reinstallations if `$HOME` is preserved or restored from backup.
+    #[default]
     PortableKeyfile,
     /// Deterministic 256-bit key derived from `/etc/machine-id` and current user UID.
-    #[default]
     MachineBound,
 }
 
@@ -244,11 +244,15 @@ pub struct BunkerAppHistory {
     pub migrated_legacy_preset: bool,
 }
 
+fn legacy_missing_security_mode() -> StorageSecurityMode {
+    StorageSecurityMode::MachineBound
+}
+
 /// Root persistent storage structure for recent sessions.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionStore {
     /// Cryptographic key mode used for encrypting/decrypting session secrets.
-    #[serde(default)]
+    #[serde(default = "legacy_missing_security_mode")]
     pub security_mode: StorageSecurityMode,
     /// Ordered list of recent sessions, sorted by `last_run_unix` descending.
     pub sessions: Vec<BunkerSession>,
@@ -269,6 +273,24 @@ pub struct PermissionIssue {
     pub current_mode: u32,
     /// Expected strict Unix permission bits (`0o600` or `0o700`).
     pub expected_mode: u32,
+}
+
+/// Summary of records deleted when removing a bunker profile from [`SessionStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RemovedProfileSummary {
+    /// Number of saved session entries removed for the bunker.
+    pub removed_sessions: usize,
+    /// Whether per-bunker MRU-4 application history was removed.
+    pub removed_app_history: bool,
+    /// Whether a standalone note for the bunker was removed.
+    pub removed_standalone_note: bool,
+}
+
+impl RemovedProfileSummary {
+    /// Returns `true` if at least one session, app history record, or standalone note was removed.
+    pub fn any_removed(&self) -> bool {
+        self.removed_sessions > 0 || self.removed_app_history || self.removed_standalone_note
+    }
 }
 
 /// Applies 5S sorting and LRU-5 rotation to the session list.
@@ -605,6 +627,27 @@ impl SessionStore {
     /// Removes any standalone note for `bunker_name`, returning `true` if one existed.
     pub fn remove_bunker_note(&mut self, bunker_name: &str) -> bool {
         self.bunker_notes.remove(bunker_name).is_some()
+    }
+
+    /// Removes all persisted records associated with `bunker_name` (saved sessions,
+    /// MRU-4 application history, and any standalone note).
+    pub fn remove_bunker_profile(&mut self, bunker_name: &str) -> RemovedProfileSummary {
+        let trimmed = bunker_name.trim();
+        if trimmed.is_empty() {
+            return RemovedProfileSummary::default();
+        }
+
+        let before = self.sessions.len();
+        self.sessions.retain(|s| s.bunker_name != trimmed);
+        let removed_sessions = before - self.sessions.len();
+        let removed_app_history = self.remove_bunker_app_history(trimmed);
+        let removed_standalone_note = self.remove_bunker_note(trimmed);
+
+        RemovedProfileSummary {
+            removed_sessions,
+            removed_app_history,
+            removed_standalone_note,
+        }
     }
 
     /// Updates an existing shortcut entry matching `target_id` in place within `recent` or `archived`
@@ -1225,15 +1268,21 @@ fn decrypt_secret(key: &[u8; 32], enc_str: &str) -> Option<String> {
     String::from_utf8(cipher_bytes).ok()
 }
 
-/// Obtains the persistent machine ID from `/etc/machine-id` or standard system fallbacks.
+/// Returns `true` if `path` exists and contains a non-empty persistent machine ID.
+pub fn has_persistent_machine_id_at(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Returns `true` if `/etc/machine-id` exists and is non-empty on this host.
+pub fn has_persistent_machine_id() -> bool {
+    has_persistent_machine_id_at(Path::new("/etc/machine-id"))
+}
+
+/// Obtains the persistent machine ID from `/etc/machine-id` or standard fallbacks.
 fn get_machine_id() -> String {
     if let Ok(content) = fs::read_to_string("/etc/machine-id") {
-        let trimmed = content.trim().to_string();
-        if !trimmed.is_empty() {
-            return trimmed;
-        }
-    }
-    if let Ok(content) = fs::read_to_string("/var/lib/dbus/machine-id") {
         let trimmed = content.trim().to_string();
         if !trimmed.is_empty() {
             return trimmed;
@@ -2538,6 +2587,147 @@ PORT=8080"
             .expect_err("write_private_file must reject symlink target");
         assert!(err.to_string().contains("symlink"));
         assert_eq!(fs::read(&target).unwrap(), b"original-content");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_remove_bunker_profile_cleans_all_records() {
+        let mut store = SessionStore::default();
+
+        let make_entry = |id: &str, cmd: &str, ts: u64| BunkerAppEntry {
+            id: id.to_string(),
+            name: cmd.to_string(),
+            exec_cmd: cmd.to_string(),
+            exec_args: vec![],
+            desktop_id: None,
+            custom_env: None,
+            env_profile: BunkerEnvProfile::DesktopInteractive,
+            isolate_app_profile: true,
+            isolated_dbus: true,
+            share_host_dbus: false,
+            compat_snap: false,
+            last_run_unix: ts,
+        };
+
+        store.sessions.push(BunkerSession {
+            id: "sess-target".to_string(),
+            bunker_name: "vpn-target".to_string(),
+            headless: false,
+            env_profile: BunkerEnvProfile::DesktopInteractive,
+            mode: BunkerMode::AirGapped,
+            note: Some("Target session note".to_string()),
+            app_preset: AppPreset::Firefox,
+            custom_cmd: None,
+            custom_env: None,
+            last_run_unix: 100,
+            is_pinned: false,
+            autoconnect: false,
+            isolate_app_profile: true,
+            isolated_dbus: true,
+            share_host_dbus: false,
+            compat_snap: false,
+        });
+        store.sessions.push(BunkerSession {
+            id: "sess-keep".to_string(),
+            bunker_name: "vpn-keep".to_string(),
+            headless: false,
+            env_profile: BunkerEnvProfile::DesktopInteractive,
+            mode: BunkerMode::AirGapped,
+            note: Some("Keep session note".to_string()),
+            app_preset: AppPreset::Terminal,
+            custom_cmd: None,
+            custom_env: None,
+            last_run_unix: 200,
+            is_pinned: true,
+            autoconnect: false,
+            isolate_app_profile: true,
+            isolated_dbus: true,
+            share_host_dbus: false,
+            compat_snap: false,
+        });
+
+        store.record_successful_app_launch("vpn-target", make_entry("cmd:firefox", "firefox", 101));
+        store.record_successful_app_launch("vpn-keep", make_entry("cmd:curl", "curl", 201));
+
+        store.bunker_notes.insert(
+            "vpn-target".to_string(),
+            "Standalone target note".to_string(),
+        );
+        store
+            .bunker_notes
+            .insert("vpn-keep".to_string(), "Standalone keep note".to_string());
+
+        // Blank/whitespace input is a no-op.
+        let blank_summary = store.remove_bunker_profile("   ");
+        assert!(!blank_summary.any_removed());
+        assert_eq!(blank_summary, RemovedProfileSummary::default());
+
+        // Trimmed bunker name removes session, MRU-4 history, and standalone note.
+        let summary = store.remove_bunker_profile("  vpn-target  ");
+        assert!(summary.any_removed());
+        assert_eq!(
+            summary,
+            RemovedProfileSummary {
+                removed_sessions: 1,
+                removed_app_history: true,
+                removed_standalone_note: true,
+            }
+        );
+
+        assert!(store.sessions.iter().all(|s| s.bunker_name != "vpn-target"));
+        assert!(store.recent_apps("vpn-target").is_empty());
+        assert!(!store.bunker_notes.contains_key("vpn-target"));
+
+        // Other bunkers remain untouched.
+        assert_eq!(store.sessions.len(), 1);
+        assert_eq!(store.sessions[0].bunker_name, "vpn-keep");
+        assert_eq!(store.recent_apps("vpn-keep").len(), 1);
+        assert_eq!(
+            store.bunker_notes.get("vpn-keep").map(String::as_str),
+            Some("Standalone keep note")
+        );
+
+        // Removing again reports nothing removed.
+        let second = store.remove_bunker_profile("vpn-target");
+        assert!(!second.any_removed());
+    }
+
+    #[test]
+    fn test_default_portable_mode_and_machine_id_probe() {
+        assert_eq!(
+            StorageSecurityMode::default(),
+            StorageSecurityMode::PortableKeyfile
+        );
+        assert_eq!(
+            SessionStore::default().security_mode,
+            StorageSecurityMode::PortableKeyfile
+        );
+
+        let legacy: SessionStore =
+            serde_json::from_str(r#"{"sessions":[]}"#).expect("legacy JSON must deserialize");
+        assert_eq!(legacy.security_mode, StorageSecurityMode::MachineBound);
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "bunker_test_machine_id_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let missing = temp_dir.join("missing");
+        assert!(!has_persistent_machine_id_at(&missing));
+
+        let empty = temp_dir.join("empty");
+        fs::write(&empty, "  \n\t ").unwrap();
+        assert!(!has_persistent_machine_id_at(&empty));
+
+        let valid = temp_dir.join("machine-id");
+        fs::write(&valid, "0123456789abcdef0123456789abcdef\n").unwrap();
+        assert!(has_persistent_machine_id_at(&valid));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

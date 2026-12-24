@@ -105,6 +105,18 @@ pub fn parse_proc_stat_state(stat_content: &str) -> ProcessState {
     }
 }
 
+/// Returns `true` if `/proc/<pid>/stat` represents a zombie (`'Z'`) or dead (`'X'`) process.
+///
+/// Locates the **last** `')'` character so process names containing spaces or
+/// parentheses are parsed safely.
+pub(crate) fn is_proc_stat_zombie(stat: &str) -> bool {
+    let Some(close_idx) = stat.rfind(')') else {
+        return false;
+    };
+    let after_comm = stat[close_idx + 1..].trim_start();
+    matches!(after_comm.chars().next(), Some('Z') | Some('X'))
+}
+
 /// Validates that `target_pid` is safe to signal under Zero-Trust rules.
 ///
 /// Rejects PID `0` (process group), PID `1` (init/systemd), and `std::process::id()` (self).
@@ -204,6 +216,7 @@ fn signal_label(signal: libc::c_int) -> &'static str {
     match signal {
         libc::SIGSTOP => "SIGSTOP",
         libc::SIGCONT => "SIGCONT",
+        libc::SIGTERM => "SIGTERM",
         libc::SIGKILL => "SIGKILL",
         _ => "SIGNAL",
     }
@@ -319,6 +332,201 @@ pub fn signal_bunker_target(netns: &str, pid: Option<u32>, signal: libc::c_int) 
     ))
 }
 
+/// Checks whether `target_pid` is still alive in `expected_ns_id` and not a zombie/dead process.
+fn is_pid_alive_in_netns(target_pid: u32, expected_ns_id: NetnsId) -> bool {
+    let proc_ns_path = format!("/proc/{}/ns/net", target_pid);
+    let Ok(proc_ns_id) = NetnsId::from_proc_ns_path(Path::new(&proc_ns_path)) else {
+        return false;
+    };
+    if proc_ns_id != expected_ns_id {
+        return false;
+    }
+    let stat_path = format!("/proc/{}/stat", target_pid);
+    let Ok(stat_raw) = fs::read_to_string(&stat_path) else {
+        return false;
+    };
+    !is_proc_stat_zombie(&stat_raw)
+}
+
+/// Maximum number of polling intervals while waiting for processes to exit after `SIGTERM`.
+const GRACEFUL_POLL_ATTEMPTS: usize = 20;
+
+/// Delay between polling intervals during graceful shutdown (`20 * 150ms = 3s`).
+const GRACEFUL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// Performs graceful `SIGTERM` -> optional `SIGCONT` -> poll -> `SIGKILL` escalation using injected hooks.
+fn terminate_bunker_target_with<SendSig, IsAlive, Sleep>(
+    netns: &str,
+    targets: &[(u32, ProcessState)],
+    mut send_signal: SendSig,
+    mut is_alive: IsAlive,
+    mut sleep_fn: Sleep,
+) -> Result<String>
+where
+    SendSig: FnMut(u32, libc::c_int) -> Result<bool>,
+    IsAlive: FnMut(u32) -> bool,
+    Sleep: FnMut(std::time::Duration),
+{
+    if targets.is_empty() {
+        return Ok(format!(
+            "No active processes to terminate in bunker '{}'",
+            netns
+        ));
+    }
+
+    let mut remaining: Vec<u32> = Vec::with_capacity(targets.len());
+    let mut termed_count = 0usize;
+
+    for &(target_pid, state) in targets {
+        if send_signal(target_pid, libc::SIGTERM)? {
+            termed_count += 1;
+            remaining.push(target_pid);
+            if state == ProcessState::Paused {
+                let _ = send_signal(target_pid, libc::SIGCONT)?;
+            }
+        }
+    }
+
+    if remaining.is_empty() {
+        return Ok(format!(
+            "No active processes to terminate in bunker '{}'",
+            netns
+        ));
+    }
+
+    for _ in 0..GRACEFUL_POLL_ATTEMPTS {
+        remaining.retain(|&p| is_alive(p));
+        if remaining.is_empty() {
+            return Ok(format!(
+                "Gracefully terminated {} process(es) with SIGTERM in bunker '{}'",
+                termed_count, netns
+            ));
+        }
+        sleep_fn(GRACEFUL_POLL_INTERVAL);
+    }
+
+    remaining.retain(|&p| is_alive(p));
+    if remaining.is_empty() {
+        return Ok(format!(
+            "Gracefully terminated {} process(es) with SIGTERM in bunker '{}'",
+            termed_count, netns
+        ));
+    }
+
+    let mut killed_count = 0usize;
+    for target_pid in remaining {
+        if send_signal(target_pid, libc::SIGKILL)? {
+            killed_count += 1;
+        }
+    }
+
+    Ok(format!(
+        "Sent SIGTERM to {} process(es) and escalated SIGKILL to {} remaining process(es) in bunker '{}'",
+        termed_count, killed_count, netns
+    ))
+}
+
+/// Terminates a specific PID or all processes inside the isolated bunker namespace `netns`.
+///
+/// When `force` is `true`, delegates directly to [`signal_bunker_target`] with `SIGKILL`.
+/// Otherwise sends `SIGTERM` (plus `SIGCONT` for paused processes), polls up to 20 x 150 ms
+/// (3 seconds) while ignoring `'Z'`/`'X'` zombies, and escalates any surviving processes to
+/// `SIGKILL` after re-verifying `(dev, ino)` namespace identity.
+///
+/// # Arguments
+///
+/// * `netns` - Target bunker namespace name.
+/// * `pid` - Optional specific process ID; `None` targets all processes in the namespace.
+/// * `force` - When `true`, skips graceful `SIGTERM` and immediately sends `SIGKILL`.
+///
+/// # Errors
+///
+/// Returns an error if `netns` is invalid, missing, a symlink, matches the host namespace,
+/// or if signaling a target PID fails with an error other than `ESRCH`.
+pub fn terminate_bunker_target(netns: &str, pid: Option<u32>, force: bool) -> Result<String> {
+    if force {
+        return signal_bunker_target(netns, pid, libc::SIGKILL);
+    }
+
+    validate_identifier("netns_name", netns)?;
+
+    let netns_path = format!("/run/netns/{}", netns);
+    if fs::symlink_metadata(&netns_path).is_err() {
+        anyhow::bail!("Bunker namespace '{}' does not exist", netns);
+    }
+    let expected_ns_id = NetnsId::from_bunker_netns_file(Path::new(&netns_path))?;
+
+    let targets: Vec<(u32, ProcessState)> = if let Some(target_pid) = pid {
+        validate_target_pid(target_pid)?;
+        let proc_ns_path = format!("/proc/{}/ns/net", target_pid);
+        let proc_ns_id =
+            NetnsId::from_proc_ns_path(Path::new(&proc_ns_path)).with_context(|| {
+                format!(
+                    "PID {} is not accessible or exited before signaling in bunker '{}'",
+                    target_pid, netns
+                )
+            })?;
+        if proc_ns_id != expected_ns_id {
+            anyhow::bail!(
+                "PID {} does not belong to bunker namespace '{}' (namespace mismatch)",
+                target_pid,
+                netns
+            );
+        }
+        let stat_path = format!("/proc/{}/stat", target_pid);
+        let state = fs::read_to_string(&stat_path)
+            .map(|s| parse_proc_stat_state(&s))
+            .unwrap_or(ProcessState::Running);
+        vec![(target_pid, state)]
+    } else {
+        let netns_list = vec![netns.to_string()];
+        let mut by_ns = collect_processes_by_netns(&netns_list);
+        by_ns
+            .remove(netns)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| validate_target_pid(p.pid).is_ok())
+            .map(|p| (p.pid, p.state))
+            .collect()
+    };
+
+    terminate_bunker_target_with(
+        netns,
+        &targets,
+        |target_pid, signal| {
+            if validate_target_pid(target_pid).is_err() {
+                return Ok(false);
+            }
+            let proc_ns_path = format!("/proc/{}/ns/net", target_pid);
+            let Ok(proc_ns_id) = NetnsId::from_proc_ns_path(Path::new(&proc_ns_path)) else {
+                return Ok(false);
+            };
+            if proc_ns_id != expected_ns_id {
+                return Ok(false);
+            }
+            let rc = unsafe { libc::kill(target_pid as libc::pid_t, signal) };
+            if rc == 0 {
+                Ok(true)
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ESRCH) {
+                    Ok(false)
+                } else {
+                    anyhow::bail!(
+                        "Failed to send {} to PID {} in bunker '{}': {}",
+                        signal_label(signal),
+                        target_pid,
+                        netns,
+                        err
+                    );
+                }
+            }
+        },
+        |target_pid| is_pid_alive_in_netns(target_pid, expected_ns_id),
+        std::thread::sleep,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,5 +611,91 @@ mod tests {
         assert!(err.to_string().contains("symlink"));
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_is_proc_stat_zombie_variants() {
+        assert!(!is_proc_stat_zombie("123 (bash) S 1 123 123"));
+        assert!(!is_proc_stat_zombie("124 (Web Content) R 1 124 124"));
+        assert!(is_proc_stat_zombie("125 (defunct) Z 1 125 125"));
+        assert!(is_proc_stat_zombie("126 ((foo)bar) X 1 126 126"));
+        assert!(!is_proc_stat_zombie("127 ((foo)bar) T 1 127 127"));
+        assert!(!is_proc_stat_zombie("malformed-stat-line"));
+    }
+
+    #[test]
+    fn test_terminate_helper_zero_processes_returns_without_sleep() {
+        let mut slept = 0usize;
+        let mut signals = Vec::new();
+        let msg = terminate_bunker_target_with(
+            "vpn",
+            &[],
+            |pid, sig| {
+                signals.push((pid, sig));
+                Ok(true)
+            },
+            |_| true,
+            |_| slept += 1,
+        )
+        .unwrap();
+        assert!(msg.contains("No active processes"));
+        assert_eq!(slept, 0);
+        assert!(signals.is_empty());
+    }
+
+    #[test]
+    fn test_terminate_helper_graceful_and_paused_sigcont() {
+        let mut signals = Vec::new();
+        let mut polls = 0usize;
+        let mut sleeps = 0usize;
+
+        let msg = terminate_bunker_target_with(
+            "vpn",
+            &[(4001, ProcessState::Running), (4002, ProcessState::Paused)],
+            |pid, sig| {
+                signals.push((pid, sig));
+                Ok(true)
+            },
+            |_| {
+                polls += 1;
+                // Both exit after the first sleep.
+                polls <= 2
+            },
+            |_| sleeps += 1,
+        )
+        .unwrap();
+
+        assert!(msg.contains("Gracefully terminated 2"));
+        assert_eq!(sleeps, 1);
+        assert_eq!(
+            signals,
+            vec![
+                (4001, libc::SIGTERM),
+                (4002, libc::SIGTERM),
+                (4002, libc::SIGCONT),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_terminate_helper_escalates_to_sigkill_after_timeout() {
+        let mut signals = Vec::new();
+        let mut sleeps = 0usize;
+
+        let msg = terminate_bunker_target_with(
+            "vpn",
+            &[(5001, ProcessState::Running)],
+            |pid, sig| {
+                signals.push((pid, sig));
+                Ok(true)
+            },
+            |_| true,
+            |_| sleeps += 1,
+        )
+        .unwrap();
+
+        assert!(msg.contains("escalated SIGKILL to 1"));
+        assert_eq!(sleeps, GRACEFUL_POLL_ATTEMPTS);
+        assert_eq!(signals, vec![(5001, libc::SIGTERM), (5001, libc::SIGKILL)]);
     }
 }

@@ -1,97 +1,111 @@
 # BunkerDesk Product Strategy & Editions
 
+**Version:** `v1.2.0`
+
 ## 1. Cross-Distribution Target Matrix
 
-BunkerDesk operates natively across major Linux ecosystems while preserving a strict Zero-Trust privilege separation boundary:
+BunkerDesk runs natively across declarative and FHS Linux distributions while preserving a strict privilege separation boundary across `systemd`, `runit`, and `SysVinit`:
 
-0. **NixOS (`26.05+`, declarative `flake.nix` & `services.bunkerdesk` module):** Primary production-tested platform in `v1.1.x` (`security.sudo.extraRules`, `systemd.tmpfiles`, and `systemd.services`).
-1. **Standard systemd Linux (`packaging/install.sh` universal `.tar.gz` for Debian, Ubuntu, Mint, Fedora, RHEL, Arch):** Included in `v1.1.x` as an early-access / community installer backed by standard Linux kernel `netns` + `systemd` units, `/etc/sudoers.d/zz-bunkerdesk` (`visudo -cf`), and `--compat-snap` adaptations for Ubuntu Snap confinement.
-2. **Native Distribution Packages (`.deb`, `.rpm`, `AUR` `PKGBUILD`):** Planned for **`v1.2.0`** with clean-VM QA across Debian/Ubuntu/Mint, Fedora/RHEL/AlmaLinux, and Arch Linux (split into a headless `bunkerdesk` base package with zero GUI dependencies and a `bunkerdesk-ui` desktop add-on).
+| Platform | Packaging & Init Supervisor | Status (`v1.2.0`) |
+| :--- | :--- | :--- |
+| **NixOS (`26.05` / `26.11+`)** | Declarative `flake.nix` & `services.bunkerdesk` module (`systemd`, KDE Plasma 6 & XFCE) | **Production-tested** (`edition = "pro"` or `"open-core"`, 1-line `confinedServices`) |
+| **Ubuntu, Debian & Devuan 6** | Split `.deb` packages: `bunkerdesk` + `bunkerdesk-ui` (`systemd` on Ubuntu/Debian GNOME; `SysVinit` `/etc/init.d/bunkerd` on Devuan 6 XFCE; `Recommends: zenity`) | **Production-tested** (`amd64`) |
+| **Fedora 45 & Red Hat Enterprise Linux** | Split `.rpm` packages: `bunkerdesk` + `bunkerdesk-ui` (`systemd`, `SELinux Enforcing`, XFCE & GNOME; `Recommends: zenity`) | **Production-tested** (`x86_64`) |
+| **Arch Linux** | Split `PKGBUILD` + `bunkerdesk.install`: `bunkerdesk` + `bunkerdesk-ui` (`systemd`, `makepkg -si`, optional `zenity` on XFCE) | **Production-tested** (`x86_64`) |
+| **Void Linux (`glibc`)** | Split `.xbps` packages + local `x86_64-repodata`: `bunkerdesk` + `bunkerdesk-ui` (`runit` `/etc/sv/bunkerd`, optional `zenity` on XFCE) | **Production-tested** (`x86_64`) |
+| **Universal FHS Linux Archive** | `bunkerdesk-pro-1.2.0-x86_64-linux.tar.gz` (`install.sh` & `uninstall.sh --purge` for `systemd`, `runit`, and `SysVinit`) | **Production-tested** (`x86_64`, `glibc >= 2.34`) |
+
+### Split Package Design (`bunkerdesk` vs. `bunkerdesk-ui`)
+
+* **`bunkerdesk` (headless base package):** Installs `bunkerd`, the `bunker` CLI, `man` pages (`bunker(1)`, `bunkerd(8)`), service definitions, and `/etc/sudoers.d/zz-bunkerdesk` (`0440`, validated with `visudo -cf`). Pulls in zero X11, Wayland, or OpenGL libraries, making it suitable for headless servers, VMs, and SSH workstations.
+* **`bunkerdesk-ui` (desktop add-on):** Installs `bunker-ui`, `bunker-ui(1)`, the scalable vector shield icon (`/usr/share/icons/hicolor/scalable/apps/bunkerdesk.svg`, `Icon=bunkerdesk`), the application menu entry, and the system tray autostart file (`/etc/xdg/autostart/bunkerdesk-ui.desktop`).
 
 ### One-Time Onboarding Principle
-Any privileged host configuration (granting passwordless namespace entry to the `bunker` gateway binary) occurs **once during installation** (`sudo ./install.sh`, `sudo bunker setup`, or declarative NixOS module) and is audited anytime via `bunker doctor`.
+
+Privileged host configuration — creating the unprivileged `bunkerdesk` service account and installing the scoped passwordless entry rule for `bunker exec` — happens **once during package installation** (or via `sudo bunker setup` for manual source builds, or declaratively on NixOS). After installing on standard FHS distributions, log out and log back in once to activate `bunkerdesk` group membership, then verify all 6 readiness checks at any time with `bunker doctor`.
 
 ---
 
 ## 2. Licensing Model & Tiered Architecture: MIT Open Core + Proprietary Pro
 
-BunkerDesk follows a hybrid **MIT Open Core + Proprietary Pro** model (`LICENSE` and `EULA v2.4`) built on a clean **Ports & Adapters** architecture:
+BunkerDesk follows a hybrid **MIT Open Core + Proprietary Pro** model (`LICENSE` and `EULA.md` v2.4) built on a clean **Ports & Adapters** workspace boundary:
 
 * **Community / Free Tier (Open Core — `MIT License`):**
-  * Covers `bunkerd`, `bunker-ipc`, `bunker-store`, and the core `bunker` CLI.
-  * **Unlimited concurrent bunkers** with full standard **MIT** rights to use, audit, compile, modify, and fork, provided the copyright and permission notice is preserved.
-  * **Full CLI Functional Parity (Auditable Open Source):** Delivers the complete kernel isolation, ChaCha20 encryption (`bunker storage`), tunnel self-healing, `/proc` process control, `bunker doctor` auditing, and CLI/GUI app sandboxing (`bunker exec`) engine — differing from Pro solely in visual GUI/tray and live TUI ergonomics.
-* **Commercial / Pro Tier (Proprietary Binaries — `EULA v2.4`):**
-  * Covers `bunker-ui`, `bunker top`, `bunker license`, and commercial orchestration modules as closed-source binaries governed by [`EULA.md`](EULA.md).
-  * Licensed per offline **Ed25519** key for **up to 3 personal/private devices** with **zero telemetry** and **zero online DRM checks**.
-  * Organizations holding **10 or more active Pro licenses** may request a controlled, read-only Pro source-code audit under mutual NDA.
+  * Covers the four crates in the public source repository: `bunkerd`, `bunker-ipc`, `bunker-store`, and the `bunker` CLI.
+  * **Unlimited concurrent bunkers** with standard **MIT** rights to use, audit, compile, modify, and fork, provided the copyright and permission notice is preserved.
+  * **Full CLI Functional Parity (Auditable Open Source):** Delivers the complete kernel namespace orchestrator, ChaCha20 credential encryption (`Portable Keyfile` default and `Machine-Bound` option via `bunker storage`), 3-tier tunnel self-healing, 128-event RAM ring buffer (`bunker events`), profile removal (`bunker rm`), two-stage graceful `/proc` process termination (`SIGTERM` -> 3 s -> `SIGKILL`), 6-point `bunker doctor` auditing, and CLI/GUI application confinement (`bunker exec`). It differs from Pro solely in desktop GUI/tray and live TUI ergonomics.
+* **Commercial / Pro Tier (Proprietary Components — `EULA v2.4`):**
+  * Covers the `bunker-ui` desktop dashboard and system tray monitor, plus the Pro `bunker` CLI build enabling `bunker top` and `bunker license`, governed by [`EULA.md`](EULA.md).
+  * **Licensing & Availability:** Offline **Ed25519** license keys (`.lic`, valid for up to **3 personal or private devices** per key under `EULA.md` v2.4, with zero telemetry and zero online DRM checks) are available on request via SimpleX Chat (`https://smp19.simplex.im/a#Hv2HC6VISDuXDXDPRLkbC_BUjXoR8RlTkrimE9lfFdA`) or email (`konkinetics@proton.me`).
+  * **B2B Source-Code Audit:** Organizations holding **10 or more active Pro licenses** may request a controlled, read-only Pro source-code audit under a mutual Non-Disclosure Agreement (NDA).
 * **Trademarks & Brand Notice:** The MIT License applies strictly to the Open Core source code and does not grant permission to use the **BunkerDesk** or **Konkinetics Defense Systems** names, logos, or branding to market, endorse, or distribute third-party forks or modified builds.
 
-> **Commercial Availability Notice (`v1.1.x` Field-Hardening Phase):** Commercial payments are not accepted and Pro `.lic` license keys are not issued until **`v1.2.0`**, while cross-distribution field validation and native `.deb` / `.rpm` / `AUR` packaging are finalized. Throughout `v1.1.x`, you are welcome to use the full Pro Edition freely in unlimited Unregistered Evaluation Mode and report field feedback via GitHub or SimpleX Chat.
-
 ### Sublime-Style Unregistered Evaluation Mode
-* **100% Full Feature Availability:** Unregistered evaluation mode never disables features, never throttles VPN or Air-Gap throughput, and never enforces trial expiration timers.
-* **Gentle Periodic Reminders:** Only on every 10th launch of the unminimized GUI dashboard (`REMINDER_INTERVAL = 10`), a polite non-blocking dialog invites regular users to support independent development (`https://github.com/konkinetics` · SimpleX Chat `https://smp19.simplex.im/a#Hv2HC6VISDuXDXDPRLkbC_BUjXoR8RlTkrimE9lfFdA` · `konkinetics@proton.me`).
-* **Transparent Visual Status:** The window title appends `(UNREGISTERED)` and an amber `[ UNREGISTERED ]` header button enables one-click `.lic` activation with instant hot-reload.
 
-### 100% Offline Ed25519 Cryptographic Licensing
-* **Zero Telemetry & Zero DRM:** Verification is purely mathematical (`ed25519-dalek 2` over domain-separated `BunkerDesk-Pro-License-v1:` ASCII-armored JSON payloads). Expiration dates are validated strictly against **`UTC YYYY-MM-DD`**, while user-facing timestamps in `bunker-ui`, `bunker top`, and `bunker license` follow the user's local OS locale (`LC_TIME` / `TZ`).
+* **Unrestricted Feature Set & Throughput:** Unregistered evaluation mode (`[ UNREGISTERED ]`) does not disable isolation features, throttle WireGuard or Air-Gap throughput, or enforce trial expiration timers.
+* **Non-Blocking Periodic Reminders:** On every 10th launch of the unminimized GUI dashboard (`REMINDER_INTERVAL = 10`), a non-blocking dialog invites regular users to request a Pro license key and support independent development.
+* **Clear Visual Status:** The dashboard window title appends `(UNREGISTERED)` and displays an amber `[ UNREGISTERED ]` header button supporting one-click `.lic` file activation with immediate hot-reload.
+
+### Offline Ed25519 Cryptographic Licensing
+
+* **Offline Signature Verification & Zero Telemetry:** License keys are verified locally using `Ed25519` signatures over domain-separated `BunkerDesk-Pro-License-v1:` ASCII-armored JSON payloads. The Pro components make no background license network requests and collect no telemetry. Expiration dates are evaluated against **`UTC YYYY-MM-DD`**, while user-facing timestamps in `bunker-ui`, `bunker top`, and `bunker license` follow the local OS locale (`LC_ALL` / `LC_TIME` / `LANG` and `TZ`).
 * **Offline Lookup Priority:**
   1. `$BUNKERDESK_LICENSE_FILE` (explicit environment override)
   2. `$XDG_CONFIG_HOME/bunkerdesk/pro.lic` (fallback `~/.config/bunkerdesk/pro.lic`, mode `0600`)
   3. `/etc/bunkerdesk/pro.lic` (system-wide deployment)
 
-| Capability | Community Edition (Open Core) | Pro Edition — Evaluation (Unregistered) | Pro Edition — Registered (Commercial) |
+| Capability | Community Edition (Open Core) | Pro Edition — Evaluation (`[ UNREGISTERED ]`) | Pro Edition — Registered (Commercial) |
 | :--- | :--- | :--- | :--- |
-| **Target Audience** | Security-auditing users, CLI/server admins, organizations | Users evaluating Pro desktop & TUI workflows | Engineers, power users, DevOps teams |
+| **Target Audience** | Security-auditing users, CLI/server admins, custom builders | Users evaluating Pro desktop & TUI workflows | Engineers, power users, DevOps & security teams |
 | **License Governance** | `MIT License` (`LICENSE`) | `EULA v2.4` (Unlimited Evaluation) | `EULA v2.4` (Offline Ed25519, up to 3 devices/key) |
-| **Active Bunkers Limit** | **Unlimited** concurrent bunkers | **Unlimited** concurrent bunkers | **Unlimited** concurrent bunkers |
-| **Feature Set & Speed** | **Full isolation & CLI parity**, zero throttling | **100% Full Pro features**, zero throttling | **100% Full Pro features**, zero throttling |
-| **Telemetry / Online DRM** | **Zero** | **Zero** (100% offline verification) | **Zero** (100% offline verification) |
+| **Concurrent Bunkers** | **Unlimited** | **Unlimited** | **Unlimited** |
+| **Engine & Throughput** | **Full isolation & CLI parity**, unthrottled | **Full Pro feature set**, unthrottled | **Full Pro feature set**, unthrottled |
+| **Telemetry / Online DRM** | **None** | **None** (offline verification) | **None** (offline verification) |
 | **UI Header & Title** | N/A (CLI only) | Amber `[ UNREGISTERED ]` badge & title suffix | Green `[ PRO ]` badge with licensee & key ID |
-| **Evaluation Reminders** | None | Polite dialog on every 10th GUI open | **None** |
+| **Evaluation Reminders** | None | Non-blocking dialog on every 10th GUI open | **None** |
 | **Included Components** | `bunkerd`, `bunker-ipc`, `bunker-store`, `bunker` | Full suite + `bunker-ui`, `bunker top`, `bunker license` | Full suite + `bunker-ui`, `bunker top`, `bunker license` |
-| **Isolation Modes (`v1.1.x`)** | **WireGuard** & **Air-Gap (`lo`-only)** | **WireGuard** & **Air-Gap (`lo`-only)** | **WireGuard** & **Air-Gap (`lo`-only)** |
-| **IPv6 Stack Policy** | **Strict IPv4-only** (leak prevention) | **Strict IPv4-only** (leak prevention) | **Strict IPv4-only** (leak prevention) |
-| **Configuration Storage** | ChaCha20 `SessionStore` + `bunker storage` CLI | ChaCha20 `SessionStore` + `MRU-4` app shortcuts | ChaCha20 `SessionStore` + `MRU-4` app shortcuts |
-| **Source Audit Rights** | Public Open Core repository | Public Open Core repository | Controlled B2B Pro source audit under NDA ($\ge 10$ keys) |
+| **Isolation Modes (`v1.2.0`)** | **WireGuard** (`[PQ-PSK]` aware) & **Air-Gap (`lo`-only)** | **WireGuard** (`[PQ-PSK]` aware) & **Air-Gap (`lo`-only)** | **WireGuard** (`[PQ-PSK]` aware) & **Air-Gap (`lo`-only)** |
+| **IPv6 Stack Policy** | **IPv4-only** (IPv6 disabled inside bunker namespaces) | **IPv4-only** (IPv6 disabled inside bunker namespaces) | **IPv4-only** (IPv6 disabled inside bunker namespaces) |
+| **Credential Storage** | ChaCha20 `sessions.json` (`Portable Keyfile` default + `Machine-Bound`) | ChaCha20 `sessions.json` + per-bunker `Start ▾` (`MRU-4` & `.desktop` catalog) | ChaCha20 `sessions.json` + per-bunker `Start ▾` (`MRU-4` & `.desktop` catalog) |
+| **Source Audit Rights** | Public Open Core repository | Public Open Core repository | Controlled B2B Pro source audit under NDA (>= 10 keys) |
 
 ---
 
-## 3. Release Roadmap (`KDS-02`: `v1.1.0` → `v2.0.0`)
+## 3. Release Roadmap (`KDS-02`: `v1.1.0` -> `v2.0.0`)
 
-* **`v1.1.2` (Current Release):** Per-application WireGuard & Air-Gap (`lo`-only) kernel namespaces, sterile per-bunker D-Bus & automatic RAM web-link containment (`xdg-open`/`gio`/`exo-open` shims), ChaCha20-encrypted `bunker-store` (`Machine-Bound` / `Portable Keyfile`, `MRU-4` app history, system bunker notes), `/proc` process tree & `SIGSTOP`/`SIGCONT`/`SIGKILL` control, 3-tier tunnel resilience (L1 fail-closed kill-switch, L2 `6×3s` fast stabilization & backoff self-healing, L3 `bunker reconnect`), `bunkerd` capability de-escalation, `bunker doctor` 6-point readiness check, English-only `bunker-ui` with per-bunker `Start ▾` menus and `Shortcut Properties`, and offline `Ed25519` Pro licensing.
-* **`v1.2.0` (Planned — Desktop Ergonomics & Native Distribution Packages):**
-  * Unified **Object -> Action** bunker detail card in `bunker-ui` (replacing any dual simple/expert UI split) with a collapsible process tree and classic top menu bar.
-  * Managed OS application menu launchers with shield badges (`X-BunkerDesk-Managed=true`, stripping `DBusActivatable=true` to block GNOME/KDE host-bus escapes).
-  * Clearer **`[System]`** badge (replacing `[Ephemeral]`) for externally managed namespaces, `bunker rm` CLI profile removal, graceful `SIGTERM` before `SIGKILL` process shutdown, RAM-only tunnel event ring buffer (`bunker events`), and native **`.deb`**, **`.rpm`**, and **Arch `AUR`** packages (headless `bunkerdesk` + desktop `bunkerdesk-ui`).
+* **`v1.1.0` – `v1.1.2` (Foundation Baseline):** Privilege-separated `bunkerd` daemon and `bunker` CLI gateway, per-application WireGuard and offline Air-Gap (`lo`-only) kernel namespaces, dedicated per-bunker D-Bus bus and in-bunker URL opener shims (`xdg-open`, `gio`, `exo-open`), ChaCha20-encrypted `bunker-store`, 3-tier tunnel resilience, `/proc` namespace-inode process control, 6-point `bunker doctor` audit, `bunker-ui` with per-bunker `Start ▾` menus and `Shortcut Properties`, and offline `Ed25519` Pro licensing.
+* **`v1.2.0` (Current Release — Multi-Distro Native Packages, Portable Vault & Lifecycle Telemetry):**
+  * Split native packages (`bunkerdesk` headless base + `bunkerdesk-ui` desktop add-on) for **Ubuntu, Debian & Devuan 6** (`.deb`), **Fedora 45 & RHEL** (`.rpm`, `SELinux Enforcing`), **Arch Linux** (`PKGBUILD`), and **Void Linux** (`.xbps`), alongside declarative **NixOS (`26.05` / `26.11+`)** and universal `.tar.gz` FHS installers across `systemd`, `runit`, and `SysVinit`.
+  * **`Portable Keyfile` by default:** New `sessions.json` (`0600`) stores default to a random 256-bit key in `~/.local/state/bunkerdesk/.vault.key` (`0600`), surviving OS reinstallations with `$HOME` backups and running cleanly on distributions without `/etc/machine-id` (Void Linux, Devuan 6), while keeping `Machine-Bound` mode available via `bunker storage set machine-bound`.
+  * **Operational lifecycle & telemetry upgrades:** 128-entry RAM-only tunnel event ring buffer (`bunker events [<netns>] [--limit N] [--json]`, zero disk writes), `bunker rm <name> [--purge-data] [-f|--force]` profile removal, two-stage graceful termination (`SIGTERM` -> 3 s -> `SIGKILL`) across `bunker kill`, `bunker down`, and `bunker-ui`, plus **`[PQ-PSK]`** post-quantum preshared-key and **`[System]`** external namespace badges.
+  * **DNS & runtime mount hardening:** Private read-only `/run` tree inside `bunker exec` mount namespaces (preventing host `nscd`, `systemd-resolved`, or `avahi-daemon` service restarts from re-exposing host DNS sockets), `bunker doctor` `[6/6]` audit for `RuntimeDirectoryPreserve=yes` on `nscd.service`, and scalable vector branding (`Icon=bunkerdesk`).
 * **`v1.3.0` (Planned — Guarded Sandbox for AI Agents & Local Development):**
-  * Kernel **Landlock LSM** single-folder filesystem jail built into `bunker exec` (zero containers, zero root runtime), exposing only the selected project directory for writes while hiding `~/.ssh`, `~/.gnupg`, browser profiles, wallets, and personal documents.
-  * In-bunker DNS + dynamic `nftables` **domain allow-list** blocking unauthorized domains and raw-IP bypasses without TLS MITM (with live Pro block notifications and one-click allow controls in `bunker-ui` and `bunker policy`).
-  * Direct no-VPN **`BunkerMode::Clearnet`** marked with a high-contrast **`DIRECT / REAL IP`** indicator — enabling local filesystem + domain-allow-list sandboxing immediately after installation without a VPN subscription *(R&D reserve `v1.3.x+`: isolated OpenVPN `.ovpn` `TCP/443` & `UDP/443`, external decoy API token gateway, and post-quantum `ML-DSA` v2 license keys)*.
+  * Kernel **Landlock LSM** single-folder filesystem jail built into `bunker exec` (`--jail <dir>`, zero containers, zero root runtime), exposing only the selected project directory for writes while hiding `~/.ssh`, `~/.gnupg`, browser profiles, wallets, and personal documents.
+  * In-bunker DNS + dynamic `nftables` **domain allow-list** blocking unauthorized domains and raw-IP bypasses without TLS MITM (with live Pro block notifications and allow controls in `bunker-ui` and `bunker policy`).
+  * Direct no-VPN **`BunkerMode::Clearnet`** marked with a high-contrast **`DIRECT / REAL IP`** indicator — enabling local filesystem and domain-allow-list confinement immediately after installation without a VPN subscription *(R&D reserve `v1.3.x+`: isolated OpenVPN `.ovpn` `TCP/443` & `UDP/443`, external decoy API token gateway, and post-quantum `ML-DSA` v2 license keys)*.
 * **`v2.0.0` (Planned Major — Dynamic Primary Desktop Session Bunker):**
-  * Runs the primary graphical Linux desktop session inside a managed `netns: desktop` bunker under always-on VPN, supporting live zero-restart switching between *Clearnet Sandbox* and *Shield Active*.
-  * Pairs the always-on VPN desktop with dedicated **`BunkerMode::Clearnet`** (**`DIRECT / REAL IP`**) bypass bunkers for online banking, payment gateways, and strict anti-VPN services — isolating direct real-IP apps topologically from the VPN desktop.
+  * Runs the primary graphical Linux desktop session inside a managed `netns: desktop` namespace under always-on VPN, supporting live switching between *Clearnet Sandbox* and *Shield Active* without closing open applications.
+  * Pairs the VPN-protected desktop with dedicated **`BunkerMode::Clearnet`** (**`DIRECT / REAL IP`**) bypass bunkers for online banking, payment gateways, and strict anti-VPN services — keeping real-IP applications topologically separated from the primary session.
 
 ---
 
-## 4. Security Model for Process Execution (Zero-Trust Gateway)
+## 4. Security Model for Process Execution
 
-To prevent turning the privileged daemon (`bunkerd`) into a Remote Code Execution (RCE) surface:
+To prevent turning the privileged network daemon (`bunkerd`) into a local privilege-escalation or arbitrary command-execution surface:
 
-* **`bunkerd` never spawns arbitrary user applications.** It is strictly scoped to kernel network topology, in-bunker DNS forwarding, and `/proc` telemetry.
-* **`bunker exec` acts as the minimal capability-scoped gateway:**
-  1. Verifies target network namespace presence (and prints optional `--warn-offline` or host-daemon Poka-Yoke warnings).
-  2. Preserves required desktop/locale variables while isolating XDG/browser profiles (`~/.local/share/bunkerdesk/env/<name>/`), spawning a sterile per-bunker D-Bus bus, and injecting RAM web-link opener shims.
-  3. Enters `/run/netns/<name>` via `libc::setns(fd, CLONE_NEWNET)` and bind-mounts `/etc/netns/<name>/resolv.conf` (while masking host NSS/DNS sockets with `/dev/null`) inside a private mount namespace.
-  4. Permanently and irreversibly drops root privileges back to the calling user (`initgroups`, `setresgid`, `setresuid`, `prctl(PR_SET_NO_NEW_PRIVS)`).
-  5. Replaces the process image (`execvp`) with the target application.
+* **`bunkerd` does not spawn user applications.** It is scoped strictly to kernel network namespace topology, WireGuard tunnel lifecycle, in-bunker DNS forwarding (`127.0.0.53:53`), RAM event logging, and `/proc` namespace-inode telemetry/signaling.
+* **`bunker exec` acts as a minimal privilege-dropping execution wrapper:**
+  1. Verifies target network namespace presence (and emits optional `--warn-offline` or host-daemon socket warnings when clients such as `docker`, `podman`, or `virsh` are invoked).
+  2. Preserves required desktop and locale variables while redirecting XDG/browser profiles (`~/.local/share/bunkerdesk/env/<name>/`), starting a dedicated per-bunker D-Bus session bus, and prepending ephemeral in-bunker URL opener shims to `$PATH`.
+  3. Enters `/run/netns/<name>` via `libc::setns(fd, CLONE_NEWNET)`, creates a private mount namespace (`CLONE_NEWNS`), constructs a private read-only `/run` tree that masks host NSS/DNS socket directories (`nscd`, `systemd-resolved`, `avahi-daemon`) across host daemon restarts, and bind-mounts `/etc/netns/<name>/resolv.conf` read-only over `/etc/resolv.conf`.
+  4. Permanently and irreversibly drops privileges back to the calling user (`initgroups`, `setresgid`, `setresuid`, `prctl(PR_SET_NO_NEW_PRIVS)`).
+  5. Replaces the process image (`execvp`) with the target command.
 
 ---
 
-## 5. Why Engineers & Sysadmins Prefer BunkerDesk Over Containers
+## 5. Operational Advantages Over Containers
 
-1. **Zero Filesystem & Image Tax (Host-Native Execution — `v1.1.0`):** Processes inside a BunkerDesk namespace use host binaries, GPU drivers, audio, fonts, and hardware tokens directly — zero container images to rebuild or patch.
-2. **Kernel Inode Process X-Ray (`bunker ps`, `bunker top`, `bunker-ui` — `v1.1.0`):** Real-time `/proc` namespace-inode inspection shows every PID inside each bunker with instant `SIGSTOP` / `SIGCONT` / `SIGKILL` control.
-3. **6-Line `systemd` Daemon Binding (`v1.1.2`):** Lock background services (`monerod`, `snowflake-proxy`, `transmission-daemon`, `libp2p-relay`) into any headless bunker via standard `NetworkNamespacePath=`, `BindReadOnlyPaths=`, and `InaccessiblePaths=` directives — or 1-line `services.bunkerdesk.confinedServices` on NixOS (see [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)).
-4. **Future Enterprise Extensions (`v1.3.0+` Roadmap):** Landlock single-folder jails & live DNS/`nftables` domain allow-lists for AI coding agents (`v1.3.0`), automated `systemd` drop-in helpers, and verifiable topology audit reports.
+1. **No Filesystem Image Tax (Host-Native Execution):** Processes inside a BunkerDesk namespace use host binaries, GPU drivers, display servers, PipeWire audio, fonts, and hardware tokens directly — with no container rootfs images to rebuild or patch.
+2. **Kernel Inode Process Tree & RAM Event Telemetry (`bunker ps`, `bunker events`, `bunker top`, `bunker-ui`):** Real-time `/proc` namespace-inode inspection lists every PID inside each bunker with `SIGSTOP` / `SIGCONT` and graceful two-stage termination (`SIGTERM` -> 3 s -> `SIGKILL`), paired with a 128-entry RAM-only tunnel lifecycle log.
+3. **7-Line `systemd` Daemon Confinement (or 1-Line NixOS `confinedServices`):** Bind background daemons (`monerod`, `snowflake-proxy`, `transmission-daemon`, `libp2p-relay`) into headless bunkers using standard `NetworkNamespacePath=`, `TemporaryFileSystem=`, `BindReadOnlyPaths=`, and `InaccessiblePaths=` directives (see [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)).
+4. **Broad Init & Distribution Portability (`v1.2.0+`):** Runs across `systemd`, `runit`, and `SysVinit` distributions without requiring container runtimes, cgroup v2 delegation, or rootless overlayfs mounts.

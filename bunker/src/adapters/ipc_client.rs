@@ -40,7 +40,7 @@ pub fn query_daemon(socket_path: &str, request: &IpcRequest) -> Result<IpcRespon
         )
     })?;
 
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
     send_message(&mut stream, request)?;

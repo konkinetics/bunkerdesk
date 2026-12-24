@@ -1,7 +1,7 @@
 # Topological VPN Bunkers from Scratch
 ### Or: How Not to Use BunkerDesk
 
-> **Platform Scope:** The manual blueprint in Sections 1 through 6 was written, verified, and run in production on **NixOS (26.05+, declarative `systemd` stage-2, in-tree `wireguard.ko`)** for declarative reproducibility. It assumes working fluency with Linux namespaces, capability bounding sets, `iproute2`, and `systemd` units. If you prefer to build this manually on an imperative FHS distribution, adapting unit paths, `/etc/resolv.conf` lifecycle, and privilege wrappers to your init and resolver stack is left to you. *(BunkerDesk `v1.1.0` itself ships native support for both NixOS and standard FHS Linux — including Ubuntu/Debian with Snap, Arch, RHEL/Fedora under `SELinux Enforcing`, and Void Linux on `runit`.)*
+> **Platform Scope:** The manual blueprint in Sections 1 through 6 was written, verified, and run in production on **NixOS (26.05+, declarative `systemd` stage-2, in-tree `wireguard.ko`)** for declarative reproducibility. It assumes working fluency with Linux namespaces, capability bounding sets, `iproute2`, and `systemd` units. If you prefer to build this manually on an imperative FHS distribution, adapting unit paths, `/etc/resolv.conf` lifecycle, and privilege wrappers to your init and resolver stack is left to you. *(BunkerDesk `v1.2.0` itself ships native support for both NixOS and standard FHS Linux — including Ubuntu/Debian with Snap, Arch, RHEL/Fedora under `SELinux Enforcing`, Void Linux on `runit`, and Devuan on `SysVinit`.)*
 
 Most desktop VPN clients treat traffic isolation as a routing preference rather than a hard kernel boundary. They instantiate `wg0` inside the host's root network namespace (`init_net`), layer `fwmark` policy-routing tables on top, inject `nftables` or `iptables` rules into the host firewall as a "kill-switch," and hope that `systemd-resolved`, DHCP renewals, or an IPv6 Router Advertisement never win a race condition when the machine resumes from `S3` suspend.
 
@@ -124,8 +124,9 @@ systemd.services."snowflake-bunkered" = {
     RuntimeDirectory = "snowflake-bunkered";
     RuntimeDirectoryMode = "0750";
     NetworkNamespacePath = "/run/netns/vpn-relay";
-    BindReadOnlyPaths = [ "/etc/netns/vpn-relay/resolv.conf:/etc/resolv.conf" ];
-    InaccessiblePaths = [ "-/run/nscd/socket" "-/var/run/nscd/socket" "-/run/systemd/resolve/io.systemd.Resolve" "-/run/systemd/resolve/io.systemd.Resolve.Monitor" "-/run/avahi-daemon/socket" ];
+    TemporaryFileSystem = [ "/run/systemd/resolve:ro,mode=0755" ];
+    BindReadOnlyPaths = [ "/etc/netns/vpn-relay/resolv.conf:/etc/resolv.conf" "-/etc/netns/vpn-relay/resolv.conf:/run/systemd/resolve/stub-resolv.conf" "-/etc/netns/vpn-relay/resolv.conf:/run/systemd/resolve/resolv.conf" ];
+    InaccessiblePaths = [ "-/run/nscd" "-/var/run/nscd" "-/run/avahi-daemon" ];
     CapabilityBoundingSet = "";
     NoNewPrivileges = true;
     ExecStart = "${pkgs.snowflake}/bin/proxy";
@@ -291,7 +292,7 @@ Until mainstream distributions and desktop environments adopt that model nativel
 
 Over months of daily operation, maintaining that workstation setup meant incrementally solving each operational corner case described in Sections 2 through 6: offline boot deadlocks, host-side endpoint DNS re-resolution and roaming recovery, ChaCha20-encrypted credential storage at rest (replacing plaintext `.env` files on disk), capability-clean privilege transitions without nested `sudo`, sterile per-bunker D-Bus mini-buses, ephemeral RAM `PATH` shims for desktop URL openers, `127.0.0.53` stub forwarding for Snap browsers, and live `rtnetlink` / `/proc/*/ns/net` monitoring with instant `SIGSTOP`/`SIGCONT`/`SIGKILL` process control so stalled WireGuard handshakes or stray processes are visible at a glance.
 
-Eventually, those scripts, wrappers, and units outgrew NixOS-only glue and were consolidated into a small privilege-separated Rust daemon (`bunkerd`) and unprivileged user-space clients (`bunker` CLI and `bunker-ui`) running across both NixOS and standard FHS distributions (`systemd`, `runit`, `SELinux Enforcing`, and Snap). Along the way, the engine expanded beyond VPNs to include autonomous **Air-Gap (`lo`-only)** namespaces for local AI models and offline tools — requiring no VPN subscription at all — and a built-in `bunker doctor` readiness audit. The entire kernel isolation engine and CLI (`bunkerd` + `bunker`) are published as **Open Core** with full functional parity and zero bunker limits, while the optional Pro Edition adds the `bunker-ui` desktop control plane and `bunker top` live TUI.
+Eventually, those scripts, wrappers, and units outgrew NixOS-only glue and were consolidated into a small privilege-separated Rust daemon (`bunkerd`) and unprivileged user-space clients (`bunker` CLI and `bunker-ui`) running across both NixOS and standard FHS distributions (`systemd`, `runit`, `SysVinit`, `SELinux Enforcing`, and Snap). Along the way, the engine expanded beyond VPNs to include autonomous **Air-Gap (`lo`-only)** namespaces for local AI models and offline tools — requiring no VPN subscription at all — and a built-in `bunker doctor` readiness audit. The entire kernel isolation engine and CLI (`bunkerd` + `bunker`) are published as **Open Core** with full functional parity and zero bunker limits, while the optional Pro Edition adds the `bunker-ui` desktop control plane and `bunker top` live TUI.
 
 We are also continuing directly along the path outlined at the top of this section: upcoming releases add kernel **Landlock LSM** single-folder filesystem jails and live DNS/`nftables` domain allow-lists for AI coding agents (`v1.3.0`), followed by a dynamic primary desktop session bunker in `netns: desktop` (`v2.0.0`).
 

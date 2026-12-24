@@ -27,14 +27,15 @@ use bunker_ipc::wg_config::{
 };
 use bunker_ipc::{
     default_ui_socket_path, BunkerMode, BunkerStatus, BunkerUpRequest, IpcRequest, IpcResponse,
-    ProcessState, UiControlCommand, DEFAULT_NETNS_NAME, DEFAULT_SOCKET_PATH,
+    ProcessState, TunnelEvent, UiControlCommand, DEFAULT_NETNS_NAME, DEFAULT_SOCKET_PATH,
 };
 use bunker_store::{
     audit_secret_permissions, AppPreset, BunkerSession, SessionStore, StorageSecurityMode,
 };
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Parsed options for `bunker exec`.
@@ -626,8 +627,25 @@ fn handle_new_cmd(socket_path: &str, args: &[String]) -> Result<()> {
     }
 }
 
-/// Formats a `BunkerStatus` process tree into a human-readable string.
-pub(crate) fn format_process_tree(status: &BunkerStatus) -> String {
+/// Loads the set of saved bunker profile names from `SessionStore`, returning an empty set on load failure.
+pub(crate) fn load_saved_bunker_names() -> HashSet<String> {
+    SessionStore::load()
+        .map(|s| {
+            s.sessions
+                .into_iter()
+                .map(|sess| sess.bunker_name)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Formats a `BunkerStatus` process tree into a human-readable string, appending
+/// ` [PQ-PSK]` for WireGuard tunnels with a preshared key and ` [System]` for active
+/// namespaces without a saved profile in `saved_names`.
+pub(crate) fn format_process_tree_with_saved(
+    status: &BunkerStatus,
+    saved_names: &HashSet<String>,
+) -> String {
     let mut out = String::new();
     if status.instances.is_empty() {
         let _ = writeln!(out, "No active bunkers found.");
@@ -647,18 +665,42 @@ pub(crate) fn format_process_tree(status: &BunkerStatus) -> String {
             ("🔴", "OFFLINE")
         };
 
+        let psk_badge = if inst.has_preshared_key {
+            " [PQ-PSK]"
+        } else {
+            ""
+        };
+        let system_badge = if inst.netns_exists && !saved_names.contains(&inst.netns_name) {
+            " [System]"
+        } else {
+            ""
+        };
+
         let ip = inst.assigned_ip.as_deref().unwrap_or("unassigned");
         if inst.alias.is_empty() {
             let _ = writeln!(
                 out,
-                "{} {} [{}] | iface: {} | IP: {}",
-                badge, inst.netns_name, mode_label, inst.interface_name, ip
+                "{} {} [{}]{}{} | iface: {} | IP: {}",
+                badge,
+                inst.netns_name,
+                mode_label,
+                psk_badge,
+                system_badge,
+                inst.interface_name,
+                ip
             );
         } else {
             let _ = writeln!(
                 out,
-                "{} {} ({}) [{}] | iface: {} | IP: {}",
-                badge, inst.netns_name, inst.alias, mode_label, inst.interface_name, ip
+                "{} {} ({}) [{}]{}{} | iface: {} | IP: {}",
+                badge,
+                inst.netns_name,
+                inst.alias,
+                mode_label,
+                psk_badge,
+                system_badge,
+                inst.interface_name,
+                ip
             );
         }
 
@@ -687,6 +729,12 @@ pub(crate) fn format_process_tree(status: &BunkerStatus) -> String {
     out
 }
 
+/// Formats a `BunkerStatus` process tree into a human-readable string.
+#[cfg(test)]
+pub(crate) fn format_process_tree(status: &BunkerStatus) -> String {
+    format_process_tree_with_saved(status, &HashSet::new())
+}
+
 /// Formats a `BunkerStatus` struct as pretty-printed JSON.
 fn format_status_json(status: &BunkerStatus) -> Result<String> {
     serde_json::to_string_pretty(status).context("Failed to serialize BunkerStatus to JSON")
@@ -712,7 +760,8 @@ fn handle_ps_cmd(socket_path: &str, args: &[String]) -> Result<()> {
             if json_mode {
                 println!("{}", format_status_json(&st)?);
             } else {
-                print!("{}", format_process_tree(&st));
+                let saved_names = load_saved_bunker_names();
+                print!("{}", format_process_tree_with_saved(&st, &saved_names));
             }
             Ok(())
         }
@@ -747,12 +796,14 @@ impl TargetSignalAction {
 struct SignalArgs {
     netns: Option<String>,
     pid: Option<u32>,
+    force: bool,
 }
 
-/// Parses `[--netns <name>] [--pid <PID>]` or positional `<netns>` for `stop`/`resume`/`kill`.
+/// Parses `[--netns <name>] [--pid <PID>] [-f|--force]` or positional `<netns>` for `stop`/`resume`/`kill`.
 fn parse_signal_args(action: TargetSignalAction, args: &[String]) -> Result<SignalArgs> {
     let mut netns: Option<String> = None;
     let mut pid: Option<u32> = None;
+    let mut force = false;
     let mut idx = 0;
 
     while idx < args.len() {
@@ -791,30 +842,50 @@ fn parse_signal_args(action: TargetSignalAction, args: &[String]) -> Result<Sign
                 pid = Some(parsed_pid);
                 idx += 1;
             }
+            "-f" | "--force" if action == TargetSignalAction::Kill => {
+                force = true;
+                idx += 1;
+            }
             arg if !arg.starts_with('-') && netns.is_none() => {
                 validate_netns_name(arg)?;
                 netns = Some(arg.to_string());
                 idx += 1;
             }
             other => {
+                let usage = if action == TargetSignalAction::Kill {
+                    "bunker kill [<netns>] [--netns <name>] [--pid <PID>] [-f|--force]".to_string()
+                } else {
+                    format!(
+                        "bunker {} [<netns>] [--netns <name>] [--pid <PID>]",
+                        action.as_str()
+                    )
+                };
                 anyhow::bail!(
-                    "Unknown argument '{}' for 'bunker {}'. Usage: bunker {} [<netns>] [--netns <name>] [--pid <PID>]",
+                    "Unknown argument '{}' for 'bunker {}'. Usage: {}",
                     other,
                     action.as_str(),
-                    action.as_str()
+                    usage
                 );
             }
         }
     }
 
     if netns.is_none() && pid.is_none() {
+        let usage = if action == TargetSignalAction::Kill {
+            "bunker kill [<netns>] [--netns <name>] [--pid <PID>] [-f|--force]".to_string()
+        } else {
+            format!(
+                "bunker {} [<netns>] [--netns <name>] [--pid <PID>]",
+                action.as_str()
+            )
+        };
         anyhow::bail!(
-            "Specify a target bunker (<netns> / --netns <name>) or --pid <PID>. Usage: bunker {} [<netns>] [--netns <name>] [--pid <PID>]",
-            action.as_str()
+            "Specify a target bunker (<netns> / --netns <name>) or --pid <PID>. Usage: {}",
+            usage
         );
     }
 
-    Ok(SignalArgs { netns, pid })
+    Ok(SignalArgs { netns, pid, force })
 }
 
 /// Resolves the bunker `netns` owning `target_pid` via `IpcRequest::GetProcessTree`.
@@ -858,6 +929,10 @@ fn handle_signal_cmd(socket_path: &str, action: TargetSignalAction, args: &[Stri
             netns,
             pid: parsed.pid,
         },
+        TargetSignalAction::Kill if parsed.force => IpcRequest::ForceKillTarget {
+            netns,
+            pid: parsed.pid,
+        },
         TargetSignalAction::Kill => IpcRequest::KillTarget {
             netns,
             pid: parsed.pid,
@@ -875,6 +950,288 @@ fn handle_signal_cmd(socket_path: &str, action: TargetSignalAction, args: &[Stri
         }
         other => anyhow::bail!("Unexpected daemon response: {:?}", other),
     }
+}
+
+/// Parsed arguments for `bunker events [<netns>] [-n|--netns <name>] [-l|--limit <N>] [--json]`.
+#[derive(Debug, PartialEq, Eq)]
+struct EventsArgs {
+    netns: Option<String>,
+    limit: Option<usize>,
+    json: bool,
+}
+
+/// Parses arguments for `bunker events`.
+fn parse_events_args(args: &[String]) -> Result<EventsArgs> {
+    let mut netns: Option<String> = None;
+    let mut limit: Option<usize> = None;
+    let mut json = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-n" | "--netns" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| anyhow::anyhow!("Missing namespace name after '--netns'"))?;
+                validate_netns_name(val)?;
+                netns = Some(val.clone());
+                idx += 1;
+            }
+            arg if arg.starts_with("--netns=") => {
+                let val = arg.trim_start_matches("--netns=");
+                validate_netns_name(val)?;
+                netns = Some(val.to_string());
+                idx += 1;
+            }
+            "-l" | "--limit" => {
+                idx += 1;
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| anyhow::anyhow!("Missing integer value after '--limit'"))?;
+                let parsed = val
+                    .parse::<usize>()
+                    .with_context(|| format!("Invalid limit '{}'", val))?;
+                limit = Some(parsed);
+                idx += 1;
+            }
+            arg if arg.starts_with("--limit=") => {
+                let val = arg.trim_start_matches("--limit=");
+                let parsed = val
+                    .parse::<usize>()
+                    .with_context(|| format!("Invalid limit '{}'", val))?;
+                limit = Some(parsed);
+                idx += 1;
+            }
+            "--json" => {
+                json = true;
+                idx += 1;
+            }
+            arg if !arg.starts_with('-') && netns.is_none() => {
+                validate_netns_name(arg)?;
+                netns = Some(arg.to_string());
+                idx += 1;
+            }
+            other => {
+                anyhow::bail!(
+                    "Unknown argument '{}' for 'bunker events'. Usage: bunker events [<netns>] [-n|--netns <name>] [-l|--limit <N>] [--json]",
+                    other
+                );
+            }
+        }
+    }
+
+    Ok(EventsArgs { netns, limit, json })
+}
+
+/// Formats tunnel lifecycle events using local regional datetime formatting.
+fn format_tunnel_events(events: &[TunnelEvent]) -> String {
+    if events.is_empty() {
+        return "No tunnel events recorded in RAM since bunkerd started.\n".to_string();
+    }
+    let mut out = String::new();
+    for ev in events {
+        let ts = bunker_store::time_format::format_unix_datetime_hms_local(ev.timestamp_unix);
+        let _ = writeln!(
+            out,
+            "[{}] {:<12} {:<14} {}",
+            ts,
+            ev.netns_name,
+            ev.kind.as_str(),
+            ev.detail
+        );
+    }
+    out
+}
+
+/// Handles `bunker events [<netns>] [-n|--netns <name>] [-l|--limit <N>] [--json]`.
+fn handle_events_cmd(socket_path: &str, args: &[String]) -> Result<()> {
+    let parsed = parse_events_args(args)?;
+    let req = IpcRequest::GetEvents {
+        netns_name: parsed.netns,
+        limit: parsed.limit,
+    };
+
+    match query_daemon(socket_path, &req)? {
+        IpcResponse::Events(events) => {
+            if parsed.json {
+                let json = serde_json::to_string_pretty(&events)
+                    .context("Failed to serialize tunnel events to JSON")?;
+                println!("{}", json);
+            } else {
+                print!("{}", format_tunnel_events(&events));
+            }
+            Ok(())
+        }
+        IpcResponse::Error(err) => {
+            eprintln!("⚠️  Daemon error: {}", err);
+            std::process::exit(1);
+        }
+        other => anyhow::bail!("Unexpected daemon response: {:?}", other),
+    }
+}
+
+/// Parsed arguments for `bunker rm <name> [--purge-data] [-f|--force]`.
+#[derive(Debug, PartialEq, Eq)]
+struct RmArgs {
+    name: String,
+    purge_data: bool,
+    force: bool,
+}
+
+/// Parses arguments for `bunker rm`.
+fn parse_rm_args(args: &[String]) -> Result<RmArgs> {
+    let mut name: Option<String> = None;
+    let mut purge_data = false;
+    let mut force = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "--purge-data" => purge_data = true,
+            "-f" | "--force" => force = true,
+            s if !s.starts_with('-') && name.is_none() => {
+                validate_netns_name(s)?;
+                name = Some(s.to_string());
+            }
+            other => {
+                anyhow::bail!(
+                    "Unknown argument '{}' for 'bunker rm'. Usage: bunker rm <name> [--purge-data] [-f|--force]",
+                    other
+                );
+            }
+        }
+    }
+
+    let Some(name) = name else {
+        anyhow::bail!("Missing bunker name. Usage: bunker rm <name> [--purge-data] [-f|--force]");
+    };
+
+    Ok(RmArgs {
+        name,
+        purge_data,
+        force,
+    })
+}
+
+/// Resolves `$XDG_DATA_HOME/bunkerdesk/env/<name>` (fallback `$HOME/.local/share/bunkerdesk/env/<name>`).
+fn resolve_bunker_env_dir_from_vars(
+    xdg_data_home: Option<&str>,
+    home: Option<&str>,
+    name: &str,
+) -> Option<PathBuf> {
+    let base = xdg_data_home
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            home.filter(|s| !s.trim().is_empty())
+                .map(|h| PathBuf::from(h).join(".local").join("share"))
+        })?;
+    Some(base.join("bunkerdesk").join("env").join(name))
+}
+
+fn resolve_bunker_env_dir(name: &str) -> Option<PathBuf> {
+    let xdg = std::env::var("XDG_DATA_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    resolve_bunker_env_dir_from_vars(xdg.as_deref(), home.as_deref(), name)
+}
+
+/// Handles `bunker rm <name> [--purge-data] [-f|--force]`.
+fn handle_rm_cmd(socket_path: &str, args: &[String]) -> Result<()> {
+    let parsed = parse_rm_args(args)?;
+
+    let active_in_daemon = match query_daemon(socket_path, &IpcRequest::GetStatus) {
+        Ok(IpcResponse::Status(status)) => status
+            .instances
+            .iter()
+            .any(|i| i.netns_exists && i.netns_name == parsed.name),
+        Ok(IpcResponse::Error(_)) | Ok(_) | Err(_) => false,
+    };
+
+    if active_in_daemon {
+        if !parsed.force {
+            anyhow::bail!(
+                "Bunker '{}' is currently active. Tear it down first with 'bunker down {}' or re-run with '--force'.",
+                parsed.name,
+                parsed.name
+            );
+        }
+        match query_daemon(
+            socket_path,
+            &IpcRequest::DownBunker {
+                netns_name: parsed.name.clone(),
+            },
+        )? {
+            IpcResponse::OperationSuccess(msg) => println!("🟢 {}", msg),
+            IpcResponse::Error(err) => {
+                eprintln!("⚠️  Daemon error: {}", err);
+                std::process::exit(1);
+            }
+            other => anyhow::bail!("Unexpected daemon response: {:?}", other),
+        }
+    }
+
+    let mut store = SessionStore::load()?;
+    let summary = store.remove_bunker_profile(&parsed.name);
+    if summary.any_removed() {
+        store.save()?;
+        println!(
+            "🟢 Removed profile '{}' from sessions.json (sessions: {}, app history: {}, note: {}).",
+            parsed.name,
+            summary.removed_sessions,
+            summary.removed_app_history,
+            summary.removed_standalone_note
+        );
+    }
+
+    let mut env_dir_existed = false;
+    if let Some(env_dir) = resolve_bunker_env_dir(&parsed.name) {
+        match fs::symlink_metadata(&env_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    anyhow::bail!(
+                        "Refusing to follow or remove symlink at '{}'. Remove it manually if intended.",
+                        env_dir.display()
+                    );
+                }
+                env_dir_existed = true;
+                if parsed.purge_data {
+                    fs::remove_dir_all(&env_dir).with_context(|| {
+                        format!(
+                            "Failed to remove bunker app data directory '{}'",
+                            env_dir.display()
+                        )
+                    })?;
+                    println!(
+                        "🟢 Purged bunker app data directory '{}'.",
+                        env_dir.display()
+                    );
+                } else {
+                    println!(
+                        "ℹ️  Preserved bunker app data directory '{}' (pass '--purge-data' to delete it).",
+                        env_dir.display()
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed to inspect bunker app data directory '{}'",
+                        env_dir.display()
+                    )
+                });
+            }
+        }
+    }
+
+    if !active_in_daemon && !summary.any_removed() && !env_dir_existed {
+        anyhow::bail!(
+            "Bunker profile '{}' was not found (no active namespace, saved record, or app data directory).",
+            parsed.name
+        );
+    }
+
+    Ok(())
 }
 
 /// Parses arguments for `bunker reconnect [<alias_or_netns>]`.
@@ -1187,6 +1544,10 @@ fn storage_mode_label(mode: StorageSecurityMode) -> &'static str {
 }
 
 fn execute_storage_cmd(cmd: StorageCommand) -> Result<String> {
+    execute_storage_cmd_with(cmd, bunker_store::has_persistent_machine_id())
+}
+
+fn execute_storage_cmd_with(cmd: StorageCommand, has_machine_id: bool) -> Result<String> {
     match cmd {
         StorageCommand::Status { json } => {
             let store = SessionStore::load()?;
@@ -1233,6 +1594,11 @@ fn execute_storage_cmd(cmd: StorageCommand) -> Result<String> {
             }
         }
         StorageCommand::Set(target_mode) => {
+            if target_mode == StorageSecurityMode::MachineBound && !has_machine_id {
+                anyhow::bail!(
+                    "Cannot enable Machine-Bound storage mode: /etc/machine-id is missing or empty on this host (use 'portable' mode instead)."
+                );
+            }
             warn_if_secret_permissions_insecure();
             let mut store = SessionStore::load()?;
             store.security_mode = target_mode;
@@ -1305,6 +1671,12 @@ fn main() -> Result<()> {
         }
         "ps" => {
             return handle_ps_cmd(&socket_path, &raw_args[1..]);
+        }
+        "events" => {
+            return handle_events_cmd(&socket_path, &raw_args[1..]);
+        }
+        "rm" => {
+            return handle_rm_cmd(&socket_path, &raw_args[1..]);
         }
         "top" => {
             anyhow::bail!(
@@ -1409,7 +1781,7 @@ fn main() -> Result<()> {
         }
         other => {
             anyhow::bail!(
-                "Unknown command '{}'. Available commands: status, ps, top, ping, import, new, up, down, reconnect, stop, resume, kill, exec, doctor, ui, storage, setup, help",
+                "Unknown command '{}'. Available commands: status, ps, events, top, ping, import, new, up, down, rm, reconnect, stop, resume, kill, exec, doctor, ui, storage, setup, help",
                 other
             );
         }
@@ -1424,6 +1796,7 @@ fn main() -> Result<()> {
             println!("🟢 {}", msg);
         }
         IpcResponse::Status(st) => {
+            let saved_names = load_saved_bunker_names();
             if st.is_secure() {
                 if st.air_gapped_bunkers > 0 {
                     println!(
@@ -1455,20 +1828,35 @@ fn main() -> Result<()> {
                     } else {
                         ("🔴", "OFFLINE")
                     };
+                let psk_badge = if inst.has_preshared_key {
+                    " [PQ-PSK]"
+                } else {
+                    ""
+                };
+                let system_badge = if inst.netns_exists && !saved_names.contains(&inst.netns_name) {
+                    " [System]"
+                } else {
+                    ""
+                };
                 println!(
-                    "   {} netns: {:<8} | iface: {:<8} (UP: {:<5}) | IP: {:<15} | target: {} ({})",
+                    "   {} netns: {:<8} | iface: {:<8} (UP: {:<5}) | IP: {:<15} | target: {} ({}){}{}",
                     badge,
                     inst.netns_name,
                     inst.interface_name,
                     inst.interface_up,
                     inst.assigned_ip.as_deref().unwrap_or("unassigned"),
                     inst.probe_target.as_deref().unwrap_or("n/a"),
-                    state_label
+                    state_label,
+                    psk_badge,
+                    system_badge
                 );
                 if let Some(hint) = &inst.health_hint {
                     println!("      ↳ hint: {}", hint);
                 }
             }
+        }
+        IpcResponse::Events(events) => {
+            print!("{}", format_tunnel_events(&events));
         }
         IpcResponse::Error(err) => {
             eprintln!("⚠️  Daemon error: {}", err);
@@ -1677,6 +2065,208 @@ mod tests {
         assert!(parse_signal_args(TargetSignalAction::Stop, &[]).is_err());
         // Path traversal netns must fail
         assert!(parse_signal_args(TargetSignalAction::Kill, &["../bad".to_string()]).is_err());
+
+        // -f / --force allowed ONLY for kill
+        assert!(!s1.force);
+        assert!(!s2.force);
+        assert!(!s3.force);
+        let kf = parse_signal_args(
+            TargetSignalAction::Kill,
+            &["vpn".to_string(), "--force".to_string()],
+        )
+        .expect("Failed kill --force");
+        assert!(kf.force);
+        let kf_short = parse_signal_args(
+            TargetSignalAction::Kill,
+            &["-f".to_string(), "--pid".to_string(), "123".to_string()],
+        )
+        .expect("Failed kill -f");
+        assert!(kf_short.force);
+        assert_eq!(kf_short.pid, Some(123));
+
+        assert!(parse_signal_args(
+            TargetSignalAction::Stop,
+            &["vpn".to_string(), "--force".to_string()]
+        )
+        .is_err());
+        assert!(parse_signal_args(
+            TargetSignalAction::Resume,
+            &["vpn".to_string(), "-f".to_string()]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_parse_events_args_and_format() {
+        use bunker_ipc::TunnelEventKind;
+
+        assert_eq!(
+            parse_events_args(&[]).unwrap(),
+            EventsArgs {
+                netns: None,
+                limit: None,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_events_args(&[
+                "work".to_string(),
+                "--limit".to_string(),
+                "15".to_string(),
+                "--json".to_string()
+            ])
+            .unwrap(),
+            EventsArgs {
+                netns: Some("work".to_string()),
+                limit: Some(15),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_events_args(&[
+                "-n".to_string(),
+                "vpn-nl".to_string(),
+                "-l".to_string(),
+                "5".to_string()
+            ])
+            .unwrap(),
+            EventsArgs {
+                netns: Some("vpn-nl".to_string()),
+                limit: Some(5),
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_events_args(&["--netns=vpn".to_string(), "--limit=3".to_string()]).unwrap(),
+            EventsArgs {
+                netns: Some("vpn".to_string()),
+                limit: Some(3),
+                json: false,
+            }
+        );
+        assert!(parse_events_args(&["../bad".to_string()]).is_err());
+        assert!(parse_events_args(&["--limit".to_string(), "abc".to_string()]).is_err());
+        assert!(parse_events_args(&["--unknown".to_string()]).is_err());
+
+        assert_eq!(
+            format_tunnel_events(&[]),
+            "No tunnel events recorded in RAM since bunkerd started.\n"
+        );
+        let formatted = format_tunnel_events(&[TunnelEvent {
+            timestamp_unix: 1_700_000_000,
+            netns_name: "vpn-nl".to_string(),
+            kind: TunnelEventKind::L2Healed,
+            detail: "endpoint refreshed".to_string(),
+        }]);
+        assert!(formatted.contains("vpn-nl"));
+        assert!(formatted.contains("L2_HEALED"));
+        assert!(formatted.contains("endpoint refreshed"));
+        assert!(formatted.starts_with('['));
+    }
+
+    #[test]
+    fn test_parse_rm_args_and_env_dir_resolution() {
+        assert_eq!(
+            parse_rm_args(&["old-vpn".to_string()]).unwrap(),
+            RmArgs {
+                name: "old-vpn".to_string(),
+                purge_data: false,
+                force: false,
+            }
+        );
+        assert_eq!(
+            parse_rm_args(&[
+                "temp".to_string(),
+                "--purge-data".to_string(),
+                "-f".to_string()
+            ])
+            .unwrap(),
+            RmArgs {
+                name: "temp".to_string(),
+                purge_data: true,
+                force: true,
+            }
+        );
+        assert!(parse_rm_args(&[]).is_err());
+        assert!(parse_rm_args(&["../escape".to_string()]).is_err());
+        assert!(parse_rm_args(&["vpn".to_string(), "--unknown".to_string()]).is_err());
+
+        assert_eq!(
+            resolve_bunker_env_dir_from_vars(Some("/custom/data"), Some("/home/alice"), "work"),
+            Some(PathBuf::from("/custom/data/bunkerdesk/env/work"))
+        );
+        assert_eq!(
+            resolve_bunker_env_dir_from_vars(Some("  "), Some("/home/alice"), "work"),
+            Some(PathBuf::from(
+                "/home/alice/.local/share/bunkerdesk/env/work"
+            ))
+        );
+        assert_eq!(resolve_bunker_env_dir_from_vars(None, None, "work"), None);
+    }
+
+    #[test]
+    fn test_format_process_tree_pq_psk_and_system_badges() {
+        use bunker_ipc::BunkerInstance;
+
+        let status = BunkerStatus {
+            netns_name: "vpn".to_string(),
+            interface_name: "wg_vpn".to_string(),
+            netns_exists: true,
+            interface_exists: true,
+            interface_up: true,
+            assigned_ip: Some("10.128.0.2".to_string()),
+            is_online: true,
+            probe_target: Some("9.9.9.10".to_string()),
+            active_bunkers: 2,
+            online_bunkers: 2,
+            air_gapped_bunkers: 0,
+            degraded_bunkers: vec![],
+            instances: vec![
+                BunkerInstance {
+                    netns_name: "vpn-saved".to_string(),
+                    alias: String::new(),
+                    interface_name: "wg_saved".to_string(),
+                    netns_exists: true,
+                    interface_exists: true,
+                    interface_up: true,
+                    is_air_gapped: false,
+                    assigned_ip: Some("10.128.0.2".to_string()),
+                    external_ip: None,
+                    is_online: true,
+                    probe_target: Some("9.9.9.10".to_string()),
+                    health_hint: None,
+                    is_managed: true,
+                    has_preshared_key: true,
+                    processes: vec![],
+                },
+                BunkerInstance {
+                    netns_name: "vpn-sys".to_string(),
+                    alias: String::new(),
+                    interface_name: "wg_sys".to_string(),
+                    netns_exists: true,
+                    interface_exists: true,
+                    interface_up: true,
+                    is_air_gapped: false,
+                    assigned_ip: Some("10.128.0.3".to_string()),
+                    external_ip: None,
+                    is_online: true,
+                    probe_target: Some("9.9.9.10".to_string()),
+                    health_hint: None,
+                    is_managed: false,
+                    has_preshared_key: false,
+                    processes: vec![],
+                },
+            ],
+        };
+
+        let mut saved = HashSet::new();
+        saved.insert("vpn-saved".to_string());
+
+        let tree = format_process_tree_with_saved(&status, &saved);
+        assert!(tree.contains("vpn-saved [ONLINE] [PQ-PSK] |"));
+        assert!(!tree.contains("vpn-saved [ONLINE] [PQ-PSK] [System]"));
+        assert!(tree.contains("vpn-sys [ONLINE] [System] |"));
+        assert!(!tree.contains("vpn-sys [ONLINE] [PQ-PSK]"));
     }
 
     #[test]
@@ -1757,6 +2347,7 @@ mod tests {
                     probe_target: Some("9.9.9.10".to_string()),
                     health_hint: None,
                     is_managed: false,
+                    has_preshared_key: false,
                     processes: vec![ProcessInfo {
                         pid: 101,
                         comm: "firefox".to_string(),
@@ -1778,6 +2369,7 @@ mod tests {
                     probe_target: Some("9.9.9.10".to_string()),
                     health_hint: None,
                     is_managed: false,
+                    has_preshared_key: false,
                     processes: vec![ProcessInfo {
                         pid: 202,
                         comm: "transmission".to_string(),
@@ -1799,6 +2391,7 @@ mod tests {
                     probe_target: None,
                     health_hint: None,
                     is_managed: false,
+                    has_preshared_key: false,
                     processes: vec![],
                 },
             ],
@@ -1887,6 +2480,7 @@ mod tests {
                     probe_target: None,
                     health_hint: None,
                     is_managed: true,
+                    has_preshared_key: false,
                     processes: vec![],
                 },
                 BunkerInstance {
@@ -1903,6 +2497,7 @@ mod tests {
                     probe_target: None,
                     health_hint: None,
                     is_managed: true,
+                    has_preshared_key: false,
                     processes: vec![],
                 },
             ],
@@ -2069,9 +2664,11 @@ mod tests {
             .save()
             .expect("Initial MachineBound save must succeed");
 
-        let set_portable_out =
-            execute_storage_cmd(StorageCommand::Set(StorageSecurityMode::PortableKeyfile))
-                .expect("Switching to PortableKeyfile must succeed");
+        let set_portable_out = execute_storage_cmd_with(
+            StorageCommand::Set(StorageSecurityMode::PortableKeyfile),
+            true,
+        )
+        .expect("Switching to PortableKeyfile must succeed");
         assert!(set_portable_out.contains("Portable Keyfile"));
 
         let vault_key_path = SessionStore::get_vault_key_path().unwrap();
@@ -2111,8 +2708,15 @@ mod tests {
             Some(custom_env_secret)
         );
 
+        let machine_id_err = execute_storage_cmd_with(
+            StorageCommand::Set(StorageSecurityMode::MachineBound),
+            false,
+        )
+        .expect_err("Switching to MachineBound without /etc/machine-id must fail");
+        assert!(machine_id_err.to_string().contains("/etc/machine-id"));
+
         let set_machine_out =
-            execute_storage_cmd(StorageCommand::Set(StorageSecurityMode::MachineBound))
+            execute_storage_cmd_with(StorageCommand::Set(StorageSecurityMode::MachineBound), true)
                 .expect("Switching back to MachineBound must succeed");
         assert!(set_machine_out.contains("Machine-Bound"));
 
@@ -2128,7 +2732,7 @@ mod tests {
             Some(custom_env_secret)
         );
 
-        let status_json = execute_storage_cmd(StorageCommand::Status { json: true })
+        let status_json = execute_storage_cmd_with(StorageCommand::Status { json: true }, true)
             .expect("JSON status must succeed");
         let parsed: serde_json::Value =
             serde_json::from_str(&status_json).expect("Status JSON must be valid");

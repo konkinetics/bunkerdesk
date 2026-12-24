@@ -1,5 +1,5 @@
-.\" BunkerDesk CLI manual page (v1.1.2)
-.TH BUNKER 1 "December 2026" "BunkerDesk 1.1.2" "User Commands"
+.\" BunkerDesk CLI manual page (v1.2.0)
+.TH BUNKER 1 "December 2026" "BunkerDesk 1.2.0" "User Commands"
 .SH NAME
 bunker \- Zero-Trust Topological VPN & Air-Gap Isolation CLI
 .SH SYNOPSIS
@@ -23,8 +23,8 @@ autonomous offline Air-Gap (\fBlo\fR-only) sandboxes.
 .PP
 Applications launched via
 .B bunker exec
-enter the target network namespace (\fBCLONE_NEWNET\fR), bind-mount the namespace's
-isolated \fIresolv.conf\fR and mask host NSS/DNS sockets with \fI/dev/null\fR, permanently and irreversibly drop all root privileges back
+enter the target network namespace (\fBCLONE_NEWNET\fR), build a private read-only \fI/run\fR tree (\fBCLONE_NEWNS\fR), bind-mount
+the isolated \fIresolv.conf\fR while masking host NSS/DNS sockets across resolver restarts, permanently and irreversibly drop all root privileges back
 to the calling user (\fBinitgroups\fR, \fBsetresgid\fR, \fBsetresuid\fR,
 \fBPR_SET_NO_NEW_PRIVS\fR), and apply per-bunker XDG/browser profile isolation, a sterile
 per-bunker D-Bus session bus, and ephemeral RAM web-link opener shims so clicked HTTP/HTTPS
@@ -33,12 +33,16 @@ links stay inside the same bunker.
 .SS Monitoring & Diagnostics
 .TP
 .B status
-Show live interface state, assigned tunnel IPv4, probe target, and L2/L3 health hints
+Show live interface state, assigned tunnel IPv4, probe target, \fB[PQ\-PSK]\fR / \fB[System]\fR badges, and L2/L3 health hints
 for all discovered VPN and Air-Gap bunkers (default command when invoked without arguments).
 .TP
 .B ps [\fB\-\-json\fR]
 List active bunkers and every process running inside each namespace (\fBPID\fR,
 \fBRunning\fR/\fBPaused\fR state, and command line) in human-readable text or JSON.
+.TP
+.B events [\fInetns\fR] [\fB\-n\fR|\fB\-\-netns\fR \fIname\fR] [\fB\-l\fR|\fB\-\-limit\fR \fIN\fR] [\fB\-\-json\fR]
+Query the 128-entry RAM-only ring buffer in \fBbunkerd\fR(8) for recent tunnel events
+(\fBUP\fR, \fBDOWN\fR, \fBDEGRADED\fR, \fBL2_HEALED\fR, \fBL3_RECONNECTED\fR) in local time or JSON.
 .TP
 .B ping
 Send an IPC heartbeat to
@@ -49,7 +53,7 @@ and verify \fBPONG\fR liveness.
 Run the 6-point host readiness and security audit: [1/6] host tools (\fBip\fR, \fBwg\fR,
 \fBsysctl\fR), [2/6] \fBbunkerdesk\fR group and active session membership, [3/6] daemon
 socket and \fBPONG\fR health, [4/6] passwordless execution gateway, [5/6] \fB0700\fR/\fB0600\fR
-secret and license permissions, and [6/6] host NSS/DNS IPC socket masking. Pass \fB\-\-fix\fR to automatically repair file and
+secret and license permissions, and [6/6] host NSS/DNS IPC socket masking plus \fBnscd.service\fR \fBRuntimeDirectoryPreserve=yes\fR audit. Pass \fB\-\-fix\fR to automatically repair file and
 directory permissions.
 .SS Lifecycle & Configuration
 .TP
@@ -65,6 +69,10 @@ config file or \fB\-\-air\-gap\fR (default namespace: \fBvpn\fR).
 .B down [\fInetns_name\fR]
 Stop the in-bunker DNS forwarder, remove the WireGuard interface, clean up
 \fI/etc/netns/<name>\fR, and delete the network namespace (default: \fBvpn\fR).
+.TP
+.B rm \fIname\fR [\fB\-\-purge\-data\fR] [\fB\-f\fR|\fB\-\-force\fR]
+Delete saved profile records from \fIsessions.json\fR (tearing down active namespaces
+first with \fB\-\-force\fR; deleting \fI~/.local/share/bunkerdesk/env/<name>/\fR only with \fB\-\-purge\-data\fR).
 .TP
 .B reconnect [\fIalias_or_netns\fR]
 Perform L3 zero-downtime tunnel recovery: re-resolve the WireGuard peer endpoint on the
@@ -84,8 +92,9 @@ Freeze (\fBSIGSTOP\fR) a specific PID or all processes inside a bunker namespace
 .B resume [\fInetns\fR] [\fB\-\-netns\fR \fIname\fR] [\fB\-\-pid\fR \fIPID\fR]
 Resume (\fBSIGCONT\fR) a frozen PID or all frozen processes inside a bunker namespace.
 .TP
-.B kill [\fInetns\fR] [\fB\-\-netns\fR \fIname\fR] [\fB\-\-pid\fR \fIPID\fR]
-Immediately terminate (\fBSIGKILL\fR) a specific PID or all processes inside a bunker.
+.B kill [\fInetns\fR] [\fB\-\-netns\fR \fIname\fR] [\fB\-\-pid\fR \fIPID\fR] [\fB\-f\fR|\fB\-\-force\fR]
+Terminate a PID or bunker gracefully (\fBSIGTERM\fR \-> 3s \-> \fBSIGKILL\fR), or send
+\fBSIGKILL\fR immediately when \fB\-f\fR/\fB\-\-force\fR is passed.
 .SS System & Pro Edition
 .TP
 .B ui \fBshow\fR|\fBquit\fR
@@ -94,7 +103,7 @@ Focus/restore or cleanly exit a running per-user
 instance.
 .TP
 .B storage [\fBstatus\fR [\fB\-\-json\fR] | \fBset\fR \fBmachine\-bound\fR|\fBportable\fR]
-Inspect or switch the ChaCha20 encryption key strategy for \fIsessions.json\fR (\fB0600\fR): \fBMachine\-Bound\fR (derived from \fI/etc/machine-id\fR and UID) or \fBPortable Keyfile\fR (random 32-byte key in \fI~/.local/state/bunkerdesk/.vault.key\fR, \fB0600\fR).
+Inspect or switch the ChaCha20 encryption key strategy for \fIsessions.json\fR (\fB0600\fR): \fBPortable Keyfile\fR (default for new stores; random 32-byte key in \fI~/.local/state/bunkerdesk/.vault.key\fR, \fB0600\fR) or \fBMachine\-Bound\fR (derived from \fI/etc/machine-id\fR and UID).
 .TP
 .B setup
 One-time host setup installing \fI/etc/sudoers.d/zz-bunkerdesk\fR (\fB0440\fR, validated via
@@ -180,13 +189,13 @@ User configuration directory (\fB0700\fR) containing \fIpro.lic\fR (\fB0600\fR).
 .TP
 .I ~/.local/state/bunkerdesk/
 Encrypted runtime state directory (\fB0700\fR) containing \fIsessions.json\fR (\fB0600\fR),
-optional \fI.vault.key\fR (\fB0600\fR, \fBPortable Keyfile\fR mode), and \fIui_eval.json\fR (\fB0600\fR).
+\fI.vault.key\fR (\fB0600\fR, default \fBPortable Keyfile\fR mode), and \fIui_eval.json\fR (\fB0600\fR).
 .TP
 .I ~/.local/share/bunkerdesk/env/<bunker>/
 Per-bunker isolated application profiles (\fB0700\fR: \fIconfig/\fR, \fIdata/\fR,
 \fIcache/\fR, \fIfirefox-profile/\fR).
 .SH BACKUPS
-Back up \fI~/.config/bunkerdesk/\fR, \fI~/.local/state/bunkerdesk/\fR (run \fBbunker storage set portable\fR before host migration so \fI.vault.key\fR is included),
+Back up \fI~/.config/bunkerdesk/\fR, \fI~/.local/state/bunkerdesk/\fR (verify \fBPortable Keyfile\fR mode via \fBbunker storage status\fR before host migration so \fI.vault.key\fR is included),
 and \fI~/.local/share/bunkerdesk/env/\fR while excluding volatile browser/app caches:
 .PP
 .nf

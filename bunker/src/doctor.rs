@@ -82,6 +82,7 @@ fn format_host_tools_report(check: &HostToolsCheck) -> String {
                 "      • Debian/Ubuntu: sudo apt install iproute2 wireguard-tools procps\n",
                 "      • Fedora/RHEL:   sudo dnf install iproute wireguard-tools procps-ng\n",
                 "      • Arch Linux:    sudo pacman -S iproute2 wireguard-tools procps-ng",
+                "\n      • Void Linux:    sudo xbps-install -S iproute2 wireguard-tools procps-ng",
             ),
             check.missing.join(", ")
         )
@@ -241,10 +242,48 @@ fn is_permission_denied_error(err: &anyhow::Error) -> bool {
     })
 }
 
-pub(crate) fn inspect_daemon_socket_and_liveness_with<F>(socket_path: &Path, ping_fn: F) -> String
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InitSupervisor {
+    Systemd,
+    Runit,
+    SysVOrOpenRc,
+}
+
+fn detect_init_supervisor() -> InitSupervisor {
+    if Path::new("/run/systemd/system").is_dir() {
+        InitSupervisor::Systemd
+    } else if Path::new("/run/runit").exists()
+        || Path::new("/var/service").exists()
+        || Path::new("/etc/sv").exists()
+    {
+        InitSupervisor::Runit
+    } else {
+        InitSupervisor::SysVOrOpenRc
+    }
+}
+
+pub(crate) fn inspect_daemon_socket_and_liveness_for<F>(
+    socket_path: &Path,
+    sup: InitSupervisor,
+    ping_fn: F,
+) -> String
 where
     F: FnOnce(&Path) -> Result<IpcResponse>,
 {
+    let (start_hint, restart_hint) = match sup {
+        InitSupervisor::Systemd => (
+            "sudo systemctl enable --now bunkerd.service",
+            "sudo systemctl restart bunkerd.service",
+        ),
+        InitSupervisor::Runit => (
+            "sudo ln -s /etc/sv/bunkerd /var/service/ && sudo sv start bunkerd",
+            "sudo sv restart bunkerd",
+        ),
+        InitSupervisor::SysVOrOpenRc => {
+            ("sudo service bunkerd start", "sudo service bunkerd restart")
+        }
+    };
+
     match fs::symlink_metadata(socket_path) {
         Ok(meta) => {
             let ft = meta.file_type();
@@ -289,10 +328,11 @@ where
                 Err(err) => format!(
                     concat!(
                         "🔴 [3/6] Daemon socket {} exists, but bunkerd did not respond ({:#}).\n",
-                        "   💡 Run: sudo systemctl restart bunkerd.service",
+                        "   💡 Run: {}",
                     ),
                     socket_path.display(),
-                    err
+                    err,
+                    restart_hint
                 ),
             }
         }
@@ -312,9 +352,10 @@ where
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => format!(
             concat!(
                 "🔴 [3/6] Daemon socket {} does not exist (bunkerd is not running).\n",
-                "   💡 Run: sudo systemctl enable --now bunkerd.service",
+                "   💡 Run: {}",
             ),
-            socket_path.display()
+            socket_path.display(),
+            start_hint
         ),
         Err(err) => format!(
             "🔴 [3/6] Failed to inspect daemon socket {}: {}",
@@ -322,6 +363,14 @@ where
             err
         ),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_daemon_socket_and_liveness_with<F>(socket_path: &Path, ping_fn: F) -> String
+where
+    F: FnOnce(&Path) -> Result<IpcResponse>,
+{
+    inspect_daemon_socket_and_liveness_for(socket_path, InitSupervisor::Systemd, ping_fn)
 }
 
 fn format_gateway_report(configured: bool, is_nixos: bool) -> String {
@@ -342,10 +391,68 @@ fn format_gateway_report(configured: bool, is_nixos: bool) -> String {
     }
 }
 
+pub(crate) fn parse_nscd_unpreserved_runtime_dir(out: &str) -> bool {
+    let mut active = false;
+    let mut has_nscd_runtime_dir = false;
+    let mut preserved_value = "";
+
+    for line in out.lines() {
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        match key {
+            "ActiveState" => active = val == "active",
+            "RuntimeDirectory" => {
+                has_nscd_runtime_dir = val.split_whitespace().any(|tok| tok == "nscd");
+            }
+            "RuntimeDirectoryPreserve" => preserved_value = val,
+            _ => {}
+        }
+    }
+
+    let not_preserved = preserved_value.is_empty() || preserved_value == "no";
+    active && has_nscd_runtime_dir && not_preserved
+}
+
+fn detect_nscd_unpreserved_runtime_dir() -> bool {
+    let Ok(output) = std::process::Command::new("systemctl")
+        .args([
+            "show",
+            "--no-pager",
+            "-p",
+            "ActiveState",
+            "-p",
+            "RuntimeDirectory",
+            "-p",
+            "RuntimeDirectoryPreserve",
+            "nscd.service",
+        ])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    parse_nscd_unpreserved_runtime_dir(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(test)]
 pub(crate) fn format_dns_socket_isolation_report(
     in_host_netns: bool,
     active_bunker: Option<&str>,
     live_sockets: &[PathBuf],
+) -> String {
+    format_dns_socket_isolation_report_with(in_host_netns, active_bunker, live_sockets, false)
+}
+
+pub(crate) fn format_dns_socket_isolation_report_with(
+    in_host_netns: bool,
+    active_bunker: Option<&str>,
+    live_sockets: &[PathBuf],
+    nscd_unpreserved: bool,
 ) -> String {
     let list: Vec<String> = live_sockets
         .iter()
@@ -366,9 +473,25 @@ pub(crate) fn format_dns_socket_isolation_report(
             format!(
                 concat!(
                     "🔴 [6/6] Unmasked host NSS/DNS IPC socket(s) visible inside {}: {}.\n",
-                    "   💡 Re-enter via 'bunker exec' (masks sockets automatically with /dev/null) or add InaccessiblePaths= to custom systemd units.",
+                    "   💡 Re-enter via 'bunker exec' (masks host DNS socket directories automatically) or add InaccessiblePaths= to custom systemd units.",
                 ),
                 scope,
+                list.join(", ")
+            )
+        }
+    } else if nscd_unpreserved {
+        if live_sockets.is_empty() {
+            concat!(
+                "🟡 [6/6] nscd.service is active with RuntimeDirectory=nscd and RuntimeDirectoryPreserve=no.\n",
+                "   💡 'bunker exec' is immune via private /run; custom systemd InaccessiblePaths= units need RuntimeDirectoryPreserve=yes on nscd.service.",
+            )
+            .to_string()
+        } else {
+            format!(
+                concat!(
+                    "🟡 [6/6] Detected host NSS/DNS IPC socket(s): {} (nscd.service has RuntimeDirectoryPreserve=no).\n",
+                    "   💡 'bunker exec' is immune via private /run; custom systemd InaccessiblePaths= units need RuntimeDirectoryPreserve=yes on nscd.service.",
+                ),
                 list.join(", ")
             )
         }
@@ -378,7 +501,7 @@ pub(crate) fn format_dns_socket_isolation_report(
         format!(
             concat!(
                 "🟢 [6/6] Detected host NSS/DNS IPC socket(s): {}.\n",
-                "   💡 'bunker exec' masks these automatically via /dev/null bind-mounts; add InaccessiblePaths= for custom systemd units.",
+                "   💡 'bunker exec' masks host DNS socket directories automatically; add InaccessiblePaths= for custom systemd units.",
             ),
             list.join(", ")
         )
@@ -417,10 +540,12 @@ pub fn handle_doctor_cmd(args: &[String]) -> Result<()> {
     // [3/6] Daemon Socket & bunkerd Liveness
     let socket_path =
         std::env::var("BUNKER_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET_PATH.to_string());
-    let sock_report = inspect_daemon_socket_and_liveness_with(Path::new(&socket_path), |p| {
-        let s = p.to_string_lossy();
-        query_daemon(&s, &IpcRequest::Ping)
-    });
+    let init_supervisor = detect_init_supervisor();
+    let sock_report =
+        inspect_daemon_socket_and_liveness_for(Path::new(&socket_path), init_supervisor, |p| {
+            let s = p.to_string_lossy();
+            query_daemon(&s, &IpcRequest::Ping)
+        });
     println!("{}", sock_report);
 
     // [4/6] Passwordless Execution Gateway
@@ -459,12 +584,18 @@ pub fn handle_doctor_cmd(args: &[String]) -> Result<()> {
     let in_host_netns = is_in_host_netns().unwrap_or(true);
     let active_bunker = detect_active_bunker_netns();
     let live_dns_sockets = detect_live_host_dns_sockets();
+    let nscd_unpreserved = if in_host_netns && active_bunker.is_none() {
+        detect_nscd_unpreserved_runtime_dir()
+    } else {
+        false
+    };
     println!(
         "{}",
-        format_dns_socket_isolation_report(
+        format_dns_socket_isolation_report_with(
             in_host_netns,
             active_bunker.as_deref(),
-            &live_dns_sockets
+            &live_dns_sockets,
+            nscd_unpreserved,
         )
     );
 
@@ -616,6 +747,40 @@ users:x:100:
         assert!(dead_msg.contains("🔴 [3/6]"));
         assert!(dead_msg.contains("systemctl restart bunkerd.service"));
 
+        let runit_missing =
+            inspect_daemon_socket_and_liveness_for(missing, InitSupervisor::Runit, |_| {
+                panic!("ping must not be called when socket is missing")
+            });
+        assert!(runit_missing
+            .contains("sudo ln -s /etc/sv/bunkerd /var/service/ && sudo sv start bunkerd"));
+
+        let runit_dead =
+            inspect_daemon_socket_and_liveness_for(&sock_path, InitSupervisor::Runit, |_| {
+                Err(anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "connection refused",
+                )))
+            });
+        assert!(runit_dead.contains("sudo sv restart bunkerd"));
+
+        let sysv_missing =
+            inspect_daemon_socket_and_liveness_for(missing, InitSupervisor::SysVOrOpenRc, |_| {
+                panic!("ping must not be called when socket is missing")
+            });
+        assert!(sysv_missing.contains("sudo service bunkerd start"));
+
+        let sysv_dead = inspect_daemon_socket_and_liveness_for(
+            &sock_path,
+            InitSupervisor::SysVOrOpenRc,
+            |_| {
+                Err(anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "connection refused",
+                )))
+            },
+        );
+        assert!(sysv_dead.contains("sudo service bunkerd restart"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -663,5 +828,32 @@ users:x:100:
         assert!(host_with_sockets.contains("/run/avahi-daemon/socket"));
         assert!(host_with_sockets.contains("bunker exec"));
         assert!(host_with_sockets.contains("InaccessiblePaths="));
+
+        // On host, nscd active with unpreserved RuntimeDirectory=nscd -> yellow warning
+        let host_nscd_warn = format_dns_socket_isolation_report_with(true, None, &sockets, true);
+        assert!(host_nscd_warn.contains("🟡 [6/6]"));
+        assert!(host_nscd_warn.contains("bunker exec"));
+        assert!(host_nscd_warn.contains("private /run"));
+        assert!(host_nscd_warn.contains("RuntimeDirectoryPreserve=yes"));
+        assert!(host_nscd_warn.contains("InaccessiblePaths="));
+    }
+
+    #[test]
+    fn test_parse_nscd_unpreserved_runtime_dir() {
+        assert!(parse_nscd_unpreserved_runtime_dir(
+            "ActiveState=active\nRuntimeDirectory=nscd\nRuntimeDirectoryPreserve=no\n"
+        ));
+        assert!(parse_nscd_unpreserved_runtime_dir(
+            "ActiveState=active\nRuntimeDirectory=foo nscd bar\nRuntimeDirectoryPreserve=\n"
+        ));
+        assert!(!parse_nscd_unpreserved_runtime_dir(
+            "ActiveState=active\nRuntimeDirectory=nscd\nRuntimeDirectoryPreserve=yes\n"
+        ));
+        assert!(!parse_nscd_unpreserved_runtime_dir(
+            "ActiveState=inactive\nRuntimeDirectory=nscd\nRuntimeDirectoryPreserve=no\n"
+        ));
+        assert!(!parse_nscd_unpreserved_runtime_dir(
+            "ActiveState=active\nRuntimeDirectory=nscd-other\nRuntimeDirectoryPreserve=no\n"
+        ));
     }
 }

@@ -8,12 +8,16 @@
 mod adapters;
 
 use adapters::capabilities::log_daemon_privilege_posture;
+use adapters::event_log::{observe_status_transitions, query_tunnel_events};
 use adapters::netlink_events::spawn_netlink_monitor;
 use adapters::netns_inspector::{discover_netns_names, inspect_single_netns, is_in_host_netns};
-use adapters::proc_inspector::{collect_processes_by_netns, signal_bunker_target};
+use adapters::proc_inspector::{
+    collect_processes_by_netns, signal_bunker_target, terminate_bunker_target,
+};
 use adapters::tunnel_manager::{
     bring_up_bunker, evaluate_and_heal_managed_bunkers, has_degraded_managed_bunkers,
     is_managed_tunnel, reconnect_bunker, restore_managed_tunnels_on_startup, tear_down_bunker,
+    tunnel_has_preshared_key,
 };
 use adapters::unix_socket::{acquire_daemon_lock, bind_secure_socket};
 use anyhow::{Context, Result};
@@ -56,6 +60,13 @@ pub fn inspect_all_bunkers(primary_netns: &str, primary_iface: &str) -> Result<B
         };
         let mut instance = inspect_single_netns(name, preferred)?;
         instance.is_managed = is_managed_tunnel(name);
+        instance.has_preshared_key = tunnel_has_preshared_key(
+            name,
+            &instance.interface_name,
+            instance.is_air_gapped,
+            instance.netns_exists,
+            instance.interface_exists,
+        );
         instance.processes = processes_by_ns.remove(name).unwrap_or_default();
         instances.push(instance);
     }
@@ -98,6 +109,7 @@ pub fn inspect_all_bunkers(primary_netns: &str, primary_iface: &str) -> Result<B
             probe_target: None,
             health_hint: None,
             is_managed: false,
+            has_preshared_key: false,
             processes: Vec::new(),
         });
 
@@ -204,11 +216,21 @@ pub fn handle_client(mut stream: UnixStream) -> Result<()> {
             }
         }
         IpcRequest::KillTarget { ref netns, pid } => {
-            match signal_bunker_target(netns, pid, libc::SIGKILL) {
+            match terminate_bunker_target(netns, pid, false) {
                 Ok(msg) => IpcResponse::OperationSuccess(msg),
                 Err(err) => IpcResponse::Error(format!("{:#}", err)),
             }
         }
+        IpcRequest::ForceKillTarget { ref netns, pid } => {
+            match terminate_bunker_target(netns, pid, true) {
+                Ok(msg) => IpcResponse::OperationSuccess(msg),
+                Err(err) => IpcResponse::Error(format!("{:#}", err)),
+            }
+        }
+        IpcRequest::GetEvents {
+            ref netns_name,
+            limit,
+        } => IpcResponse::Events(query_tunnel_events(netns_name.as_deref(), limit)),
     };
 
     send_message(&mut stream, &response)?;
@@ -241,6 +263,22 @@ impl TelemetryState {
     ///
     /// A newly initialized `TelemetryState` with a capacity-32 broadcast channel.
     pub fn new(initial_status: BunkerStatus) -> Self {
+        let empty = BunkerStatus {
+            netns_name: initial_status.netns_name.clone(),
+            interface_name: initial_status.interface_name.clone(),
+            netns_exists: false,
+            interface_exists: false,
+            interface_up: false,
+            assigned_ip: None,
+            is_online: false,
+            probe_target: None,
+            active_bunkers: 0,
+            online_bunkers: 0,
+            air_gapped_bunkers: 0,
+            degraded_bunkers: Vec::new(),
+            instances: Vec::new(),
+        };
+        observe_status_transitions(&empty, &initial_status);
         let (broadcast_tx, _) = broadcast::channel::<BunkerStatus>(32);
         Self {
             cached_status: Arc::new(RwLock::new(initial_status)),
@@ -276,14 +314,21 @@ impl TelemetryState {
             .context("Status inspection task panicked")??;
 
         let mut state_changed = false;
-        {
+        let prev_status = {
             let mut lock = self.cached_status.write().await;
             if *lock != new_status {
+                let prev = lock.clone();
                 *lock = new_status.clone();
                 state_changed = true;
+                Some(prev)
+            } else {
+                None
             }
-        }
+        };
         if state_changed {
+            if let Some(prev) = prev_status {
+                observe_status_transitions(&prev, &new_status);
+            }
             let _ = self.broadcast_tx.send(new_status);
         }
         Ok(state_changed)
@@ -318,13 +363,14 @@ pub async fn handle_async_client(
         reconnect_bunker,
         || inspect_all_bunkers(DEFAULT_NETNS_NAME, DEFAULT_WG_IFACE),
         signal_bunker_target,
+        terminate_bunker_target,
     )
     .await
 }
 
 /// Executes an asynchronous client session with injectable lifecycle, inspection, and signal callbacks.
 #[allow(clippy::too_many_arguments)]
-async fn handle_async_client_with<FUp, FDown, FReconnect, FInspect, FSignal>(
+async fn handle_async_client_with<FUp, FDown, FReconnect, FInspect, FSignal, FTerminate>(
     mut stream: tokio::net::UnixStream,
     telemetry: TelemetryState,
     trigger_tx: mpsc::Sender<()>,
@@ -333,6 +379,7 @@ async fn handle_async_client_with<FUp, FDown, FReconnect, FInspect, FSignal>(
     reconnect_fn: FReconnect,
     inspect_fn: FInspect,
     signal_fn: FSignal,
+    terminate_fn: FTerminate,
 ) -> Result<()>
 where
     FUp: FnOnce(&bunker_ipc::BunkerUpRequest) -> Result<String> + Send + 'static,
@@ -340,6 +387,7 @@ where
     FReconnect: FnOnce(&str) -> Result<String> + Send + 'static,
     FInspect: FnOnce() -> Result<BunkerStatus> + Send + 'static,
     FSignal: FnOnce(&str, Option<u32>, libc::c_int) -> Result<String> + Send + 'static,
+    FTerminate: FnOnce(&str, Option<u32>, bool) -> Result<String> + Send + 'static,
 {
     let request: IpcRequest = recv_async_message(&mut stream).await?;
 
@@ -407,8 +455,7 @@ where
         IpcRequest::KillTarget { ref netns, pid } => {
             let netns_clone = netns.clone();
             let res =
-                tokio::task::spawn_blocking(move || signal_fn(&netns_clone, pid, libc::SIGKILL))
-                    .await?;
+                tokio::task::spawn_blocking(move || terminate_fn(&netns_clone, pid, false)).await?;
             match res {
                 Ok(msg) => {
                     if let Err(err) = telemetry.refresh_with(inspect_fn).await {
@@ -425,6 +472,34 @@ where
                         .await?;
                 }
             }
+        }
+        IpcRequest::ForceKillTarget { ref netns, pid } => {
+            let netns_clone = netns.clone();
+            let res =
+                tokio::task::spawn_blocking(move || terminate_fn(&netns_clone, pid, true)).await?;
+            match res {
+                Ok(msg) => {
+                    if let Err(err) = telemetry.refresh_with(inspect_fn).await {
+                        eprintln!(
+                            "⚠️  [bunkerd] Post-ForceKillTarget telemetry refresh warning: {:#}",
+                            err
+                        );
+                    }
+                    let _ = trigger_tx.try_send(());
+                    send_async_message(&mut stream, &IpcResponse::OperationSuccess(msg)).await?;
+                }
+                Err(err) => {
+                    send_async_message(&mut stream, &IpcResponse::Error(format!("{:#}", err)))
+                        .await?;
+                }
+            }
+        }
+        IpcRequest::GetEvents {
+            ref netns_name,
+            limit,
+        } => {
+            let events = query_tunnel_events(netns_name.as_deref(), limit);
+            send_async_message(&mut stream, &IpcResponse::Events(events)).await?;
         }
         IpcRequest::UpBunker(ref spec) => {
             let spec_clone = spec.clone();
@@ -987,6 +1062,7 @@ mod tests {
                 probe_target: Some("9.9.9.10".to_string()),
                 health_hint: None,
                 is_managed: false,
+                has_preshared_key: false,
                 processes: Vec::new(),
             }],
         }
@@ -1068,6 +1144,7 @@ mod tests {
                     |_netns| Ok("reconnected".to_string()),
                     move || Ok(online_snapshot),
                     |_netns, _pid, _sig| Ok("signaled".to_string()),
+                    |_netns, _pid, _force| Ok("terminated".to_string()),
                 )
                 .await
                 .expect("Client session failed");
@@ -1152,6 +1229,7 @@ mod tests {
                     |_netns| Ok("reconnected".to_string()),
                     move || Ok(offline_snapshot),
                     |_netns, _pid, _sig| Ok("signaled".to_string()),
+                    |_netns, _pid, _force| Ok("terminated".to_string()),
                 )
                 .await
                 .expect("Client session failed");
@@ -1287,6 +1365,12 @@ mod tests {
                     |netns, pid, sig| {
                         Ok(format!("Sent signal {} to {:?} in '{}'", sig, pid, netns))
                     },
+                    |netns, pid, force| {
+                        Ok(format!(
+                            "Terminated {:?} in '{}' (force={})",
+                            pid, netns, force
+                        ))
+                    },
                 )
                 .await
                 .expect("Client session failed");
@@ -1397,6 +1481,7 @@ mod tests {
                 |netns| Ok(format!("Bunker '{}' reconnected", netns)),
                 move || Ok(online_snapshot),
                 |_netns, _pid, _sig| Ok("signaled".to_string()),
+                |_netns, _pid, _force| Ok("terminated".to_string()),
             )
             .await
             .expect("Client session failed");
@@ -1423,6 +1508,100 @@ mod tests {
             .expect("Subscriber must receive refreshed ONLINE status before OperationSuccess");
         assert!(pushed.is_secure());
         assert!(trigger_rx.try_recv().is_ok());
+
+        server_handle.await.expect("Server task failed");
+        let _ = fs::remove_file(&tmp_sock);
+    }
+
+    #[tokio::test]
+    async fn test_kill_force_kill_and_get_events_async_handlers() {
+        let tmp_sock = std::env::temp_dir()
+            .join(format!(
+                "bunkerdesk-test-kill-events-{}.sock",
+                std::process::id()
+            ))
+            .to_string_lossy()
+            .into_owned();
+        let std_listener = bind_secure_socket(&tmp_sock).expect("Failed to bind test socket");
+        std_listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::UnixListener::from_std(std_listener).unwrap();
+
+        let telemetry = TelemetryState::new(make_sample_status(true, Some("10.128.0.2")));
+        let (trigger_tx, _trigger_rx) = mpsc::channel::<()>(16);
+
+        let telemetry_srv = telemetry.clone();
+        let server_handle = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().await.expect("Accept failed");
+                let snap = make_sample_status(true, Some("10.128.0.2"));
+                handle_async_client_with(
+                    stream,
+                    telemetry_srv.clone(),
+                    trigger_tx.clone(),
+                    |_spec| Ok("up".to_string()),
+                    |_netns| Ok("down".to_string()),
+                    |_netns| Ok("reconnected".to_string()),
+                    move || Ok(snap),
+                    |_netns, _pid, _sig| Ok("signaled".to_string()),
+                    |netns, pid, force| {
+                        Ok(format!(
+                            "Terminated {:?} in '{}' (force={})",
+                            pid, netns, force
+                        ))
+                    },
+                )
+                .await
+                .expect("Client session failed");
+            }
+        });
+
+        // 1. KillTarget must pass force=false
+        let mut c1 = tokio::net::UnixStream::connect(&tmp_sock).await.unwrap();
+        send_async_message(
+            &mut c1,
+            &IpcRequest::KillTarget {
+                netns: "vpn".to_string(),
+                pid: Some(1234),
+            },
+        )
+        .await
+        .unwrap();
+        let r1: IpcResponse = recv_async_message(&mut c1).await.unwrap();
+        assert!(matches!(r1, IpcResponse::OperationSuccess(ref m) if m.contains("force=false")));
+
+        // 2. ForceKillTarget must pass force=true
+        let mut c2 = tokio::net::UnixStream::connect(&tmp_sock).await.unwrap();
+        send_async_message(
+            &mut c2,
+            &IpcRequest::ForceKillTarget {
+                netns: "vpn".to_string(),
+                pid: Some(5678),
+            },
+        )
+        .await
+        .unwrap();
+        let r2: IpcResponse = recv_async_message(&mut c2).await.unwrap();
+        assert!(matches!(r2, IpcResponse::OperationSuccess(ref m) if m.contains("force=true")));
+
+        // 3. GetEvents must return the boot Up event recorded by TelemetryState::new
+        let mut c3 = tokio::net::UnixStream::connect(&tmp_sock).await.unwrap();
+        send_async_message(
+            &mut c3,
+            &IpcRequest::GetEvents {
+                netns_name: Some("vpn".to_string()),
+                limit: Some(5),
+            },
+        )
+        .await
+        .unwrap();
+        let r3: IpcResponse = recv_async_message(&mut c3).await.unwrap();
+        match r3 {
+            IpcResponse::Events(events) => {
+                assert!(!events.is_empty(), "Expected at least one Up event");
+                assert!(events.iter().all(|e| e.netns_name == "vpn"));
+            }
+            other => panic!("Expected IpcResponse::Events, got {:?}", other),
+        }
 
         server_handle.await.expect("Server task failed");
         let _ = fs::remove_file(&tmp_sock);

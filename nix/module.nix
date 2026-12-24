@@ -168,11 +168,11 @@ in
         Name=BunkerDesk
         Comment=Zero-Trust Topological VPN & Air-Gap Isolation
         Exec=${cfg.package}/bin/bunker-ui --tray
-        Icon=security-high
+        Icon=bunkerdesk
         Terminal=false
         Type=Application
         Categories=Network;Security;System;
-        StartupWMClass=bunker-ui
+        StartupWMClass=bunkerdesk
       '';
     };
 
@@ -247,6 +247,9 @@ in
           };
         };
       }
+      (lib.mkIf (config.services.nscd.enable or false) {
+        nscd.serviceConfig.RuntimeDirectoryPreserve = lib.mkDefault "yes";
+      })
       (lib.mapAttrs' (
         name: tCfg:
         let
@@ -290,19 +293,20 @@ in
         _svcName: nsName:
         let
           hasDeclarativeTunnel = builtins.hasAttr nsName cfg.tunnels;
+          nscdEnabled = config.services.nscd.enable or false;
           depUnits =
-            if hasDeclarativeTunnel then
-              [ "bunkerdesk-tunnel-${nsName}.service" ]
-            else
-              [ "bunkerd.service" ];
+            (if hasDeclarativeTunnel then [ "bunkerdesk-tunnel-${nsName}.service" ] else [ "bunkerd.service" ])
+            ++ lib.optional nscdEnabled "nscd.service";
         in
         {
           after = depUnits;
+          wants = lib.mkIf nscdEnabled [ "nscd.service" ];
           bindsTo = lib.mkIf hasDeclarativeTunnel [ "bunkerdesk-tunnel-${nsName}.service" ];
           serviceConfig = {
             NetworkNamespacePath = "/run/netns/${nsName}";
-            BindReadOnlyPaths = [ "/etc/netns/${nsName}/resolv.conf:/etc/resolv.conf" ];
-            InaccessiblePaths = [ "-/run/nscd/socket" "-/var/run/nscd/socket" "-/run/systemd/resolve/io.systemd.Resolve" "-/run/systemd/resolve/io.systemd.Resolve.Monitor" "-/run/avahi-daemon/socket" ];
+            TemporaryFileSystem = [ "/run/systemd/resolve:ro,mode=0755" ];
+            BindReadOnlyPaths = [ "/etc/netns/${nsName}/resolv.conf:/etc/resolv.conf" "-/etc/netns/${nsName}/resolv.conf:/run/systemd/resolve/stub-resolv.conf" "-/etc/netns/${nsName}/resolv.conf:/run/systemd/resolve/resolv.conf" ];
+            InaccessiblePaths = [ "-/run/nscd" "-/var/run/nscd" "-/run/avahi-daemon" ];
             NoNewPrivileges = lib.mkDefault true;
           };
         }
