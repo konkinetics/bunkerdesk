@@ -12,10 +12,10 @@
   libxi,
   libxrandr,
   dbus,
-  version ? "1.2.0",
+  version ? "1.2.1",
   localTarball ? null,
   url ? "https://github.com/konkinetics/bunkerdesk/releases/download/v${version}/bunkerdesk-pro-${version}-x86_64-linux.tar.gz",
-  sha256 ? "263cf73428ace87f4b9d8b929c94c7a617d90fa0bcf6aa22d2bdd97b52bcdf86",
+  sha256 ? "127b02f3264751e0f91bf02e49e09a89fac57e4945f9197e2998f242741c1844",
 }:
 
 let
@@ -92,7 +92,7 @@ stdenvNoCC.mkDerivation {
     install -Dm644 /dev/stdin "$out/share/applications/bunkerdesk.desktop" <<'DESKTOP_ENTRY_EOF'
     [Desktop Entry]
     Name=BunkerDesk
-    Comment=Zero-Trust Topological VPN & Air-Gap Isolation
+    Comment=Per-application network namespace and WireGuard orchestrator
     Exec=bunker-ui
     Icon=bunkerdesk
     Terminal=false
@@ -111,9 +111,9 @@ stdenvNoCC.mkDerivation {
   '';
 
   meta = with lib; {
-    description = "Zero-Trust Topological VPN & Air-Gap Isolation Suite (Pro Edition Binary Bundle)";
+    description = "Per-application network namespace and WireGuard orchestrator (Pro Edition)";
     license = {
-      fullName = "BunkerDesk EULA v2.4";
+      fullName = "BunkerDesk EULA v2.5";
       url = "https://github.com/konkinetics/bunkerdesk";
     };
     platforms = [ "x86_64-linux" ];

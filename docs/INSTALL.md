@@ -1,6 +1,6 @@
 # Installing BunkerDesk
 
-**Version:** `v1.2.0`  
+**Version:** `v1.2.1`  
 **Audience:** Linux desktop users and system administrators
 
 This guide explains how to install, verify, upgrade, and uninstall BunkerDesk across native Linux package formats (`.deb`, `.rpm`, Arch `PKGBUILD`, and Void `.xbps`), the universal FHS release archive (`install.sh`), declarative **NixOS** (`flake.nix` and `services.bunkerdesk`), and Open Core source builds across **systemd**, **runit**, and **SysVinit** hosts.
@@ -22,20 +22,20 @@ This guide explains how to install, verify, upgrade, and uninstall BunkerDesk ac
 
 ## 1. Platform Support and Package Architecture
 
-### Target Platform Matrix (`v1.2.0`)
+### Target Platform Matrix (`v1.2.1`)
 
-| Platform | Distribution Format | Init Supervisor & Desktop Coverage (`v1.2.0`) |
+| Platform | Distribution Format | Init Supervisor & Desktop Coverage (`v1.2.1`) |
 | :--- | :--- | :--- |
 | **Ubuntu, Debian & Devuan 6** | Split `.deb` (`bunkerdesk` + `bunkerdesk-ui`) | `systemd` (Ubuntu/Debian GNOME) & `SysVinit` `/etc/init.d/bunkerd` (Devuan 6 XFCE); `amd64` |
 | **Fedora 45 & Red Hat Enterprise Linux** | Split `.rpm` (`bunkerdesk` + `bunkerdesk-ui`) | `systemd` under `SELinux Enforcing` (XFCE & GNOME); `x86_64` |
 | **Arch Linux** | Split `PKGBUILD` + `bunkerdesk.install` | `systemd` (`makepkg -si`, XFCE & standard desktops); `x86_64` |
 | **Void Linux (`glibc`)** | Split `.xbps` + local `x86_64-repodata` | `runit` (`/etc/sv/bunkerd`, XFCE & standard desktops); `x86_64` |
 | **NixOS (`26.05` / `26.11+`)** | Declarative `flake.nix` & `services.bunkerdesk` | `systemd` (KDE Plasma 6, XFCE, and headless servers); `x86_64` |
-| **Universal FHS Linux Archive** | `bunkerdesk-pro-1.2.0-x86_64-linux.tar.gz` | `install.sh` & `uninstall.sh` for `systemd`, `runit`, and `SysVinit` (`glibc >= 2.34`) |
+| **Universal FHS Linux Archive** | `bunkerdesk-pro-1.2.1-x86_64-linux.tar.gz` | `install.sh` & `uninstall.sh` for `systemd`, `runit`, and `SysVinit` (`glibc >= 2.34`) |
 
 ### Split Package Architecture (`bunkerdesk` vs. `bunkerdesk-ui`)
 
-Native distribution packages are divided into two non-overlapping components so servers never pull in desktop graphics libraries:
+Native distribution packages are divided into two non-overlapping components so headless servers do not pull in desktop graphics libraries:
 
 * **`bunkerdesk` (base daemon and CLI package):** Installs `bunkerd`, the `bunker` CLI (including `bunker top` and `bunker license` in Pro release packages), manual pages (`bunker(1)`, `bunkerd(8)`), service units, `/etc/bunkerdesk/gateway-ready` (`0644`), and `/etc/sudoers.d/zz-bunkerdesk` (`0440`, validated with `visudo -cf`). Has zero X11, Wayland, or OpenGL dependencies.
 * **`bunkerdesk-ui` (desktop GUI and tray add-on):** Requires `bunkerdesk` of the matching version and installs `bunker-ui`, `bunker-ui(1)`, the scalable vector shield icon (`/usr/share/icons/hicolor/scalable/apps/bunkerdesk.svg`, `Icon=bunkerdesk`), the desktop menu launcher (`/usr/share/applications/bunkerdesk.desktop`), and the system tray autostart entry (`/etc/xdg/autostart/bunkerdesk-ui.desktop`).
@@ -88,28 +88,28 @@ When using **Method A (Native Distribution Packages)**, your package manager res
 
 ### Prerequisites
 
-* Downloaded release package artifacts for `v1.2.0` matching your distribution (`x86_64` / `amd64`), verified against `SHA256SUMS`.
+* Downloaded release package artifacts for `v1.2.1` matching your distribution (`x86_64` / `amd64`), verified against `SHA256SUMS`.
 * An administrative user account invoking package installation via `sudo` (if you install from a direct `root` shell without `sudo`, run `usermod -aG bunkerdesk <your-username>` afterward).
 
 ### Procedure
 
-#### Ubuntu, Debian & Devuan 6 (`.deb` — `systemd` & `SysVinit`)
+#### Ubuntu, Debian & Devuan 6 (`.deb`, `systemd` & `SysVinit`)
 
-Install both packages for a desktop workstation (or install `./bunkerdesk_1.2.0-1_amd64.deb` alone on a headless server):
+Install both packages for a desktop workstation (or install `./bunkerdesk_1.2.1-1_amd64.deb` alone on a headless server):
 
 ```bash
-sudo apt install ./bunkerdesk_1.2.0-1_amd64.deb ./bunkerdesk-ui_1.2.0-1_amd64.deb
+sudo apt install ./bunkerdesk_1.2.1-1_amd64.deb ./bunkerdesk-ui_1.2.1-1_amd64.deb
 ```
 
 * `bunkerdesk-ui` declares `Recommends: zenity`, which `apt` installs by default for file dialogs on XFCE and minimal X11 sessions.
 * The post-install script automatically detects `systemd` (`bunkerd.service`) or `SysVinit` (`/etc/init.d/bunkerd` on Devuan 6), starts `bunkerd`, and adds `$SUDO_USER` to the `bunkerdesk` group.
 
-#### Fedora 45 & Red Hat Enterprise Linux (`.rpm` — `SELinux Enforcing`)
+#### Fedora 45 & Red Hat Enterprise Linux (`.rpm`, `SELinux Enforcing`)
 
-Install both packages for a desktop workstation (or `./bunkerdesk-1.2.0-1.x86_64.rpm` alone on a headless server):
+Install both packages for a desktop workstation (or `./bunkerdesk-1.2.1-1.x86_64.rpm` alone on a headless server):
 
 ```bash
-sudo dnf install ./bunkerdesk-1.2.0-1.x86_64.rpm ./bunkerdesk-ui-1.2.0-1.x86_64.rpm
+sudo dnf install ./bunkerdesk-1.2.1-1.x86_64.rpm ./bunkerdesk-ui-1.2.1-1.x86_64.rpm
 ```
 
 * `bunkerdesk` restores SELinux file contexts (`restorecon`) on `/etc/bunkerdesk`, `/etc/sudoers.d/zz-bunkerdesk`, `/run/bunkerdesk`, `/run/netns`, and `/etc/netns` automatically under `SELinux Enforcing`.
@@ -133,7 +133,7 @@ sudo usermod -aG bunkerdesk "$USER"
   sudo pacman -S --needed zenity
   ```
 
-#### Void Linux (`.xbps` + `x86_64-repodata` — `runit`)
+#### Void Linux (`.xbps` + `x86_64-repodata`, `runit`)
 
 From the directory containing the `.xbps` packages and `x86_64-repodata`:
 
@@ -182,15 +182,15 @@ Running `sudo ./install.sh` performs an idempotent installation on standard FHS 
 ### Prerequisites
 
 * Host utilities installed from [Section 2](#2-system-prerequisites).
-* Downloaded archive `bunkerdesk-pro-1.2.0-x86_64-linux.tar.gz` verified against its `.sha256` checksum.
+* Downloaded archive `bunkerdesk-pro-1.2.1-x86_64-linux.tar.gz` verified against its `.sha256` checksum.
 
 ### Procedure
 
 1. **Verify and extract the release archive:**
    ```bash
-   sha256sum -c bunkerdesk-pro-1.2.0-x86_64-linux.tar.gz.sha256
-   tar -xzf bunkerdesk-pro-1.2.0-x86_64-linux.tar.gz
-   cd bunkerdesk-pro-1.2.0-x86_64-linux
+   sha256sum -c bunkerdesk-pro-1.2.1-x86_64-linux.tar.gz.sha256
+   tar -xzf bunkerdesk-pro-1.2.1-x86_64-linux.tar.gz
+   cd bunkerdesk-pro-1.2.1-x86_64-linux
    ```
 
 2. **Run the installer for your target environment:**
@@ -227,7 +227,7 @@ Manage BunkerDesk declaratively on **NixOS (`26.05` / `26.11+`)** via `services.
 ```nix
 { config, pkgs, ... }:
 let
-  bunkerdesk = builtins.fetchTarball "https://github.com/konkinetics/bunkerdesk/archive/refs/tags/v1.2.0.tar.gz";
+  bunkerdesk = builtins.fetchTarball "https://github.com/konkinetics/bunkerdesk/archive/refs/tags/v1.2.1.tar.gz";
 in
 {
   imports = [ "${bunkerdesk}/nix/module.nix" ];
@@ -247,7 +247,7 @@ in
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    bunkerdesk.url = "github:konkinetics/bunkerdesk/v1.2.0";
+    bunkerdesk.url = "github:konkinetics/bunkerdesk/v1.2.1";
   };
 
   outputs = { self, nixpkgs, bunkerdesk, ... }: {
@@ -283,10 +283,10 @@ sudo nixos-rebuild switch --flake .#myhost
 
 ### Pro Edition, Offline Tarballs & License Keys on NixOS
 
-* **Pro Binary Bundle (`edition = "pro"`):** Fetches the SHA-256-pinned `v1.2.0` Pro archive, patches the NixOS ELF interpreter and X11/Wayland/OpenGL/D-Bus library paths, installs `Icon=bunkerdesk` and tray autostart (`autostartUi = true` by default), and sets `RuntimeDirectoryPreserve = "yes"` on `nscd.service` automatically when `services.nscd.enable` is active. Pro runs in unrestricted `[ UNREGISTERED ]` evaluation mode; offline `Ed25519` `.lic` keys (valid for up to 3 personal or private devices under `EULA.md` v2.4, zero telemetry) are available on request via SimpleX Chat or `konkinetics@proton.me`.
+* **Pro Binary Bundle (`edition = "pro"`):** Fetches the SHA-256-pinned `v1.2.1` Pro archive, patches the NixOS ELF interpreter and X11/Wayland/OpenGL/D-Bus library paths, installs `Icon=bunkerdesk` and tray autostart (`autostartUi = true` by default), and sets `RuntimeDirectoryPreserve = "yes"` on `nscd.service` automatically when `services.nscd.enable` is active. Pro runs in unrestricted `[ UNREGISTERED ]` evaluation mode. Perpetual `v1.x` offline `Ed25519` `.lic` keys (`EULA.md` `v2.5`, zero telemetry; `$40` personal up to 3 private devices or `$60/seat` team, Monero / XMR only) open for commercial sale with `v1.3.0` (`https://konkinetics.com`).
 * **Offline / Air-Gapped NixOS Rebuilds:** Point `proTarball` to a local release archive:
   ```nix
-  services.bunkerdesk.proTarball = /etc/nixos/dist/bunkerdesk-pro-1.2.0-x86_64-linux.tar.gz;
+  services.bunkerdesk.proTarball = /etc/nixos/dist/bunkerdesk-pro-1.2.1-x86_64-linux.tar.gz;
   ```
 * **License Activation:** Activate per user via `bunker license activate ~/Downloads/KDS-2026-0001.lic` (`~/.config/bunkerdesk/pro.lic`, mode `0600`) or system-wide via `services.bunkerdesk.licenseFile = "/etc/nixos/secrets/pro.lic";` (paths inside `/nix/store` are rejected at evaluation time so private keys are not copied into the world-readable Nix store).
 
@@ -299,7 +299,7 @@ sudo nixos-rebuild switch --flake .#myhost
 
 ## 6. Method D: Building Open Core from Source
 
-This method compiles `bunkerd` and `bunker` directly from the MIT-licensed Open Core source tree with zero closed-source binaries and zero X11, Wayland, or OpenGL build dependencies. Open Core includes the full kernel namespace orchestrator, ChaCha20 credential encryption (`Portable Keyfile` default and `Machine-Bound` option), 3-tier tunnel self-healing, 128-event RAM ring buffer (`bunker events`), profile management (`bunker rm`), graceful `/proc` process termination, 6-point `bunker doctor` audit, and `bunker exec` application confinement.
+This method compiles `bunkerd` and `bunker` directly from the MIT-licensed Open Core source tree with zero closed-source binaries and zero X11, Wayland, or OpenGL build dependencies. Open Core includes the full kernel namespace orchestrator, ChaCha20 credential encryption (`Portable Keyfile` default and `Machine-Bound` option), 3-tier tunnel self-healing, 128-event RAM ring buffer (`bunker events`), profile management (`bunker rm`), graceful `/proc` process termination, 6-point `bunker doctor` audit, and `bunker exec` application confinement (including the pure-Rust Wayland `StatusNotifierItem` system tray bridge).
 
 ### Prerequisites
 
@@ -359,7 +359,7 @@ Upgrading preserves your encrypted profiles (`~/.local/state/bunkerdesk/sessions
   sudo xbps-remove bunkerdesk-ui bunkerdesk
   ```
 
-System package managers never delete files inside user home directories. To remove your personal profiles, vault key, isolated browser/app directories, and Pro license after uninstalling packages, delete `~/.config/bunkerdesk`, `~/.local/state/bunkerdesk`, and `~/.local/share/bunkerdesk` manually.
+System package managers do not delete files inside user home directories. To remove your personal profiles, vault key, isolated browser/app directories, and Pro license after uninstalling packages, delete `~/.config/bunkerdesk`, `~/.local/state/bunkerdesk`, and `~/.local/share/bunkerdesk` manually.
 
 ### Uninstalling the Universal FHS Archive (`uninstall.sh`)
 
@@ -425,4 +425,4 @@ Expected output: `bunker doctor` reports **6/6 green checks**:
 
 * **User Guide, Operational Recipes, CLI Reference & Backups:** [`docs/USER_GUIDE.md`](USER_GUIDE.md)
 * **Editions, Licensing & Roadmap:** [`PRODUCT_EDITIONS.md`](../PRODUCT_EDITIONS.md)
-* **Support Channels:** SimpleX Chat (`https://smp19.simplex.im/a#Hv2HC6VISDuXDXDPRLkbC_BUjXoR8RlTkrimE9lfFdA`) · Email (`konkinetics@proton.me`) · GitHub (`https://github.com/konkinetics/bunkerdesk`)
+* **Support Channels:** Website (`https://konkinetics.com`) · SimpleX Chat (`https://smp19.simplex.im/a#Hv2HC6VISDuXDXDPRLkbC_BUjXoR8RlTkrimE9lfFdA`, direct inquiries) · Email (`konkinetics@proton.me`) · GitHub (`https://github.com/konkinetics/bunkerdesk`)

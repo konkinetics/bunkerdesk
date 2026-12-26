@@ -4,6 +4,19 @@ All notable changes to **BunkerDesk** are documented in this file ([Keep a Chang
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-26
+
+### Added
+- **Wayland `StatusNotifierItem` System Tray Bridge (`bunker`):** Added a pure-Rust D-Bus system tray bridge (`sni_dbus_bridge.rs`, zero new crate dependencies) started automatically alongside the per-bunker session bus when `WAYLAND_DISPLAY` is set (overridable via `BUNKERDESK_SNI_BRIDGE=1|0|true|false|on|off|yes|no`; dormant by default on X11). Confined Wayland apps export tray icons and menus to the host panel without host session bus exposure (`SCM_RIGHTS` Unix FD passing is closed and rejected, `RegisteredStatusNotifierItems` returns `[]`, `RegisterStatusNotifierHost` fails with `AccessDenied`, `NO_AUTO_START` is set, and only allowlisted `StatusNotifierItem` and `com.canonical.dbusmenu` interfaces are forwarded).
+- **Saved-Profile `[PQ-PSK]` Badges & Metadata Tooltip (`bunker-ui`):** Extended the green `[PQ-PSK]` badge in the bunker table and added `Post-Quantum PSK: Active (256-bit)` to the row metadata tooltip for both live WireGuard tunnels (via `bunkerd` telemetry, including `[System]` bunkers) and stopped profiles saved with a non-empty `PresharedKey` in `sessions.json` (omitted for Air-Gap profiles).
+- **Non-Blocking WireGuard Duplicate Detection (`bunker-ui`):** Added 3-tier overlap checks in the `+ New Bunker` wizard comparing normalized `Private Key`, client `IPv4 Address` (ignoring `/32` CIDR suffix and `127.0.0.1`), and case-insensitive `Endpoint` without exposing secret key material: L1 amber warning on matching key/IPv4 and matching endpoint with a saved profile, L2 amber warning on matching IPv4 with an active `[System]` tunnel, and L3 neutral hint on matching key/IPv4 with a different or empty endpoint.
+- **Active-Bunker `DEL` Confirmation Choices (`bunker-ui`):** Clicking `DEL` on a running bunker now warns that the kernel namespace is active and offers `Tear Down & Delete` (invokes `DownBunker` and deletes the profile, shortcut history, and note) or `Delete Profile Only` (deletes the saved profile while keeping the active kernel namespace running as a `[System]` tunnel).
+
+### Changed
+- **5S Process Row Cleanup (`bunker-ui`):** Removed the standalone `PID` copy button from expanded process rows (retaining `STOP`/`RESUME` and `KILL`) and made the left-column `PID <pid>  <comm>` text selectable for direct copying.
+- **Maintainer-Standard Package & Desktop Metadata (`build-packages.sh`, `export-release.sh`, `flake.nix`, `nix/`, `packaging/`, `man/`):** Replaced legacy marketing descriptions across `.deb`, `.rpm`, `PKGBUILD`, `.xbps`, Nix expressions, `.desktop` files, and manual pages (`bunker(1)`, `bunkerd(8)`, `bunker-ui(1)`) with neutral technical summaries (`Per-application network namespace and WireGuard orchestrator` and `Desktop dashboard and system tray monitor for BunkerDesk`).
+- **Pro Licensing Terms & Website Alignment (`EULA.md` v2.5, `PRODUCT_EDITIONS.md`, `README.md`, `bunker-ui`, `bunker`):** Published official product specs at `https://konkinetics.com`, updated `EULA.md` to `v2.5` (removing the B2B NDA source-audit clause and clarifying perpetual `v1.x` offline `Ed25519` licensing), published `v1.x` pricing (`$40` personal for up to 3 private devices; `$60/seat` team; Monero / XMR only), and scheduled commercial key sales to open with `v1.3.0` while unrestricted `[ UNREGISTERED ]` evaluation continues.
+
 ## [1.2.0] - 2026-12-24
 
 ### Security
@@ -20,7 +33,7 @@ All notable changes to **BunkerDesk** are documented in this file ([Keep a Chang
 ### Changed
 - **`Portable Keyfile` Storage by Default (`bunker-store`, `bunker`, `bunker-ui`):** New `sessions.json` (`0600`) stores now default to `Portable Keyfile` mode backed by a random 256-bit key in `~/.local/state/bunkerdesk/.vault.key` (`0600`), surviving OS reinstallations with `$HOME` backups and operating natively on distributions without `/etc/machine-id` (Void Linux, Devuan 6). `Machine-Bound` mode remains selectable via `bunker storage set machine-bound` on hosts with a persistent `/etc/machine-id`.
 - **Two-Stage Graceful Process Termination (`bunkerd`, `bunker kill`, `bunker-ui`):** Updated `bunker kill [<netns>] [--netns <name>] [--pid <PID>] [-f|--force]`, `bunker down`, and the `KILL` action in `bunker-ui` to send `SIGTERM` (plus `SIGCONT` for paused processes) and wait up to 3 seconds before escalating surviving processes in the target namespace inode to `SIGKILL` (`-f`/`--force` sends `SIGKILL` immediately).
-- **Commercial Pro License Availability (`PRODUCT_EDITIONS.md`, `README.md`):** Concluded the `v1.1.x` field-hardening pause; offline `Ed25519` Pro `.lic` keys (valid for up to 3 personal or private devices under `EULA.md` v2.4, zero telemetry, unrestricted `[ UNREGISTERED ]` evaluation mode) are now available on request.
+- **Commercial Pro License Availability (`PRODUCT_EDITIONS.md`, `README.md`):** Concluded the `v1.1.x` field-hardening pause; offline `Ed25519` Pro `.lic` keys (valid for up to 3 personal or private devices under `EULA.md` v2.4, zero telemetry, unrestricted `[ UNREGISTERED ]` evaluation mode) became available on request.
 
 ## [1.1.2] - 2026-12-23
 
@@ -44,7 +57,7 @@ All notable changes to **BunkerDesk** are documented in this file ([Keep a Chang
   - Least-privilege Linux `netns` daemon (`bunkerdesk` user, `NoNewPrivileges=true`, scoped capabilities, `flock`-guarded `/run/bunkerdesk/daemon.sock`).
   - IPv4-only WireGuard tunnels (IPv6 disabled, `stdin` key streaming, in-bunker `127.0.0.53:53` DNS forwarder) and offline Air-Gap (`lo`-only) namespaces.
   - 3-tier tunnel resilience (L1 topological fail-closed state, L2 `6x3s` fast stabilization & backoff self-healing, L3 live `reconnect` + volatile `0600` RAM registry) and `/proc` namespace-inode process signaling (`SIGSTOP`/`SIGCONT`/`SIGKILL`).
-- **CLI & Execution Wrapper (`bunker` — Full Open Core Parity):**
+- **CLI & Execution Wrapper (`bunker`, Full Open Core Parity):**
   - `bunker exec` (`setns`, private `resolv.conf` mount, irreversible privilege drop, `PR_SET_NO_NEW_PRIVS`), per-bunker XDG/Firefox profiles, `--host-profile`, `--no-dbus`, `--minimal-env`, `SUDO_UID`-anchored gateway drop, pure-Rust `--compat-snap` D-Bus `OpenURI` proxy, dedicated per-bunker D-Bus session bus, and in-bunker URL opener shims (`xdg-open`, `exo-open`, `gio`).
   - CLI command suite: `status`, `ps [--json]`, `ping`, `new`, `up`, `down`, `reconnect`, `import`, `stop`, `resume`, `kill`, `storage [status [--json] | set <machine-bound|portable>]`, `doctor [--fix]`, `ui <show|quit>`, and `sudo bunker setup` (`zz-bunkerdesk` + SELinux `restorecon`).
 - **Encrypted Store & Offline Licensing (`bunker-store`, `bunker-ipc`):**

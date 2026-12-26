@@ -1,15 +1,15 @@
 # Topological VPN Bunkers from Scratch
 ### Or: How Not to Use BunkerDesk
 
-> **Platform Scope:** The manual blueprint in Sections 1 through 6 was written, verified, and run in production on **NixOS (26.05+, declarative `systemd` stage-2, in-tree `wireguard.ko`)** for declarative reproducibility. It assumes working fluency with Linux namespaces, capability bounding sets, `iproute2`, and `systemd` units. If you prefer to build this manually on an imperative FHS distribution, adapting unit paths, `/etc/resolv.conf` lifecycle, and privilege wrappers to your init and resolver stack is left to you. *(BunkerDesk `v1.2.0` itself ships native support for both NixOS and standard FHS Linux — including Ubuntu/Debian with Snap, Arch, RHEL/Fedora under `SELinux Enforcing`, Void Linux on `runit`, and Devuan on `SysVinit`.)*
+> **Platform Scope:** The manual blueprint in Sections 1 through 6 was written, verified, and run in production on **NixOS (26.05+, declarative `systemd` stage-2, in-tree `wireguard.ko`)** for declarative reproducibility. It assumes working fluency with Linux namespaces, capability bounding sets, `iproute2`, and `systemd` units. If you prefer to build this manually on an imperative FHS distribution, adapting unit paths, `/etc/resolv.conf` lifecycle, and privilege wrappers to your init and resolver stack is left to you. *(BunkerDesk `v1.2.1` itself ships native support for both NixOS and standard FHS Linux, including Ubuntu/Debian with Snap, Arch, RHEL/Fedora under `SELinux Enforcing`, Void Linux on `runit`, and Devuan on `SysVinit`.)*
 
 Most desktop VPN clients treat traffic isolation as a routing preference rather than a hard kernel boundary. They instantiate `wg0` inside the host's root network namespace (`init_net`), layer `fwmark` policy-routing tables on top, inject `nftables` or `iptables` rules into the host firewall as a "kill-switch," and hope that `systemd-resolved`, DHCP renewals, or an IPv6 Router Advertisement never win a race condition when the machine resumes from `S3` suspend.
 
 The Linux kernel provides a cleaner primitive: `CLONE_NEWNET`. Instead of filtering packets inside a shared network stack, you move the interface and the target processes into a separate network topology where no clearnet route exists.
 
-This document does not cover namespace fundamentals. For readers who want to study the kernel mechanics in depth, we recommend **Michael Kerrisk's** LWN series, [**Namespaces in operation**](https://lwn.net/Articles/531114/) — we consider it essential reading, especially **Part 2** (*the namespaces API: `clone()`, `unshare()`, `setns()`, `/proc/[pid]/ns`*) and **Part 7** (*Network namespaces*).
+This document does not cover namespace fundamentals. For readers who want to study the kernel mechanics in depth, we recommend **Michael Kerrisk's** LWN series, [**Namespaces in operation**](https://lwn.net/Articles/531114/), which we consider essential reading, especially **Part 2** (*the namespaces API: `clone()`, `unshare()`, `setns()`, `/proc/[pid]/ns`*) and **Part 7** (*Network namespaces*).
 
-Below is the complete blueprint for building a dual-bunker workstation setup on pure NixOS — one headless daemon bunker and one interactive desktop GUI bunker — without installing **BunkerDesk**.
+Below is the complete blueprint for building a dual-bunker workstation setup on pure NixOS (one headless daemon bunker and one interactive desktop GUI bunker) without installing **BunkerDesk**.
 
 ---
 
@@ -22,7 +22,7 @@ In-tree WireGuard interfaces have a specific architectural property: **a `wiregu
 1. Create `wg_vpn` inside `init_net` (PID 1's namespace, where physical NICs live). Its encapsulating UDP socket stays permanently bound inside `init_net`.
 2. Move the netdev into the isolated namespace: `ip link set wg_vpn netns vpn`.
 
-Inside `netns: vpn`, the kernel routing table contains **only two interfaces**: `lo` (`127.0.0.1/8`) and `wg_vpn` (`10.64.0.2/32`, `default dev wg_vpn`). There is no physical NIC, no `veth` peer, no host LAN ARP table, no local router gateway, and — once privileges are dropped — no `CAP_NET_ADMIN` to mutate routes. If the tunnel goes down, outbound packets hit an immediate kernel dead-end (`ENETUNREACH`). Nothing leaks to clearnet because clearnet does not exist in that namespace's FIB.
+Inside `netns: vpn`, the kernel routing table contains **only two interfaces**: `lo` (`127.0.0.1/8`) and `wg_vpn` (`10.64.0.2/32`, `default dev wg_vpn`). There is no physical NIC, no `veth` peer, no host LAN ARP table, no local router gateway, and (once privileges are dropped) no `CAP_NET_ADMIN` to mutate routes. If the tunnel goes down, outbound packets hit an immediate kernel dead-end (`ENETUNREACH`). Nothing leaks to clearnet because clearnet does not exist in that namespace's FIB.
 
 ---
 
@@ -30,9 +30,9 @@ Inside `netns: vpn`, the kernel routing table contains **only two interfaces**: 
 
 Relying on `wg-quick` or ordering tunnel units after `network-online.target` introduces a classic laptop boot race: if the system boots with Wi-Fi disabled, behind a captive portal, or out of coverage, DNS resolution fails and the unit either hangs boot or enters a failed state.
 
-To avoid this, construct the namespace and configure cryptographic peers offline first. Feed keys to `wg set` via bash's builtin `printf` inside process substitution `<(...)` — secrets never touch disk, and using the shell builtin avoids forking an external binary whose arguments could be scraped from `/proc/[pid]/cmdline`. Signal `systemd-notify --ready` before touching the network, then run a lightweight L3 watchdog loop to re-bind the peer across link transitions.
+To avoid this, construct the namespace and configure cryptographic peers offline first. Feed keys to `wg set` via bash's builtin `printf` inside process substitution `<(...)`: secrets never touch disk, and using the shell builtin avoids forking an external binary whose arguments could be scraped from `/proc/[pid]/cmdline`. Signal `systemd-notify --ready` before touching the network, then run a lightweight L3 watchdog loop to re-bind the peer across link transitions.
 
-> **Endpoint Resolution Note:** Running `ip netns exec "${ns}" wg set ... endpoint "$PEER_ENDPOINT"` resolves hostnames *inside* the isolated namespace — which has no external connectivity while the tunnel is down. In this simplified manual script, `PEER_ENDPOINT` **must be a numeric `IPv4:port` literal**. Supporting DNS-based WireGuard endpoints across Wi-Fi roaming requires resolving the hostname in `init_net` on the host side before passing the resolved IP into the namespace (which `bunkerd` handles automatically).
+> **Endpoint Resolution Note:** Running `ip netns exec "${ns}" wg set ... endpoint "$PEER_ENDPOINT"` resolves hostnames *inside* the isolated namespace, which has no external connectivity while the tunnel is down. In this simplified manual script, `PEER_ENDPOINT` **must be a numeric `IPv4:port` literal**. Supporting DNS-based WireGuard endpoints across Wi-Fi roaming requires resolving the hostname in `init_net` on the host side before passing the resolved IP into the namespace (which `bunkerd` handles automatically).
 
 ```nix
 { config, pkgs, lib, ... }:
@@ -136,7 +136,7 @@ systemd.services."snowflake-bunkered" = {
 };
 ```
 
-Because `vpn-relay` owns an independent loopback instance (`127.0.0.1`), any local control or RPC port bound inside that namespace remains unreachable from unprivileged processes executing on the clearnet host (unused RPC listeners such as `:9091` should still be disabled in application configs as standard defence-in-depth). Using `bindsTo` also ensures the daemon stops immediately if `bunker-relay.service` is torn down.
+Because `vpn-relay` owns an independent loopback instance (`127.0.0.1`), any local control or RPC port bound inside that namespace remains unreachable from unprivileged processes executing on the clearnet host (unused RPC listeners such as `:9091` should still be disabled in application configs as standard defense-in-depth). Using `bindsTo` also ensures the daemon stops immediately if `bunker-relay.service` is torn down.
 
 ---
 
@@ -197,7 +197,7 @@ in {
 }
 ```
 
-Never accept target UID/GID as command-line arguments in a passwordless `sudo` wrapper — doing so turns a namespace helper into a trivial local root escalation. Notice also that `DBUS_SESSION_BUS_ADDRESS` is deliberately omitted from `env_keep`.
+Never accept target UID/GID as command-line arguments in a passwordless `sudo` wrapper; doing so turns a namespace helper into a trivial local root escalation. Notice also that `DBUS_SESSION_BUS_ADDRESS` is deliberately omitted from `env_keep`.
 
 ---
 
@@ -282,21 +282,21 @@ In practice, many desktop applications also ignore `$BROWSER` and hardcode calls
 
 ## 7. Where BunkerDesk Grew From
 
-Stepping back, most of the friction in Sections 4 through 6 is a symptom of an obsolete desktop trust model. Mainstream Linux distributions still spawn interactive user space (`user@<uid>.service`) directly inside the host's root namespaces alongside `PID 1`, physical NIC drivers, and system management daemons — granting every desktop binary ambient L2/L3 network authority and a shared `AF_UNIX` session bus by default, then attempting to bolt ad-hoc sandboxes onto a handful of "high-risk" applications after the fact.
+Stepping back, most of the friction in Sections 4 through 6 is a symptom of an obsolete desktop trust model. Mainstream Linux distributions still spawn interactive user space (`user@<uid>.service`) directly inside the host's root namespaces alongside `PID 1`, physical NIC drivers, and system management daemons, granting every desktop binary ambient L2/L3 network authority and a shared `AF_UNIX` session bus by default and then attempting to bolt ad-hoc sandboxes onto a handful of "high-risk" applications after the fact.
 
-In today's adversarial reality — supply-chain-poisoned package ecosystems, telemetry-heavy Electron runtimes, autonomous CLI agents executing arbitrary toolchains, and hostile transit networks — that baseline is inverted. Distributions should ship with user space decoupled from the host's root namespaces out of the box. `init_net` and the host root context belong strictly to a minimal, headless control plane: physical link bring-up, outer encrypted transport sockets, and ingress filtering. The interactive user session itself belongs inside the exact same default-deny container envelope (`CLONE_NEWNET`, `CLONE_NEWNS`, `Landlock`, stripped capability sets) currently reserved for untrusted workloads.
+In today's adversarial reality (supply-chain-poisoned package ecosystems, telemetry-heavy Electron runtimes, autonomous CLI agents executing arbitrary toolchains, and hostile transit networks), that baseline is inverted. Distributions should ship with user space decoupled from the host's root namespaces out of the box. `init_net` and the host root context belong strictly to a minimal, headless control plane: physical link bring-up, outer encrypted transport sockets, and ingress filtering. The interactive user session itself belongs inside the exact same default-deny container envelope (`CLONE_NEWNET`, `CLONE_NEWNS`, `Landlock`, stripped capability sets) currently reserved for untrusted workloads.
 
-Ideally, desktop environments would be engineered for this topology from first principles — with Wayland compositors, D-Bus brokers, XDG portals, and URI launchers treating namespace boundaries as first-class security domains rather than assuming a flat, globally trusted host, delivering Qubes-grade compartmentalization natively in the kernel without the memory tax of per-domain virtual machines.
+Ideally, desktop environments would be engineered for this topology from first principles, with Wayland compositors, D-Bus brokers, XDG portals, and URI launchers treating namespace boundaries as first-class security domains rather than assuming a flat, globally trusted host, delivering Qubes-grade compartmentalization natively in the kernel without the memory tax of per-domain virtual machines.
 
-Until mainstream distributions and desktop environments adopt that model natively, the gap has to be closed at the plumbing layer. Fittingly, the configuration above is not a theoretical sketch — it started from a mundane purchasing mistake. A team member bought a one-year subscription from a commercial VPN provider, only to discover afterward that its official Linux client lacked per-application split tunneling. Rather than write off the subscription or push the entire workstation through a single tunnel, we reached for raw `CLONE_NEWNET`, shell scripts, and `systemd` units.
+Until mainstream distributions and desktop environments adopt that model natively, the gap has to be closed at the plumbing layer. Fittingly, the configuration above is not a theoretical sketch: it started from a mundane purchasing mistake. A team member bought a one-year subscription from a commercial VPN provider, only to discover afterward that its official Linux client lacked per-application split tunneling. Rather than write off the subscription or push the entire workstation through a single tunnel, we reached for raw `CLONE_NEWNET`, shell scripts, and `systemd` units.
 
-Over months of daily operation, maintaining that workstation setup meant incrementally solving each operational corner case described in Sections 2 through 6: offline boot deadlocks, host-side endpoint DNS re-resolution and roaming recovery, ChaCha20-encrypted credential storage at rest (replacing plaintext `.env` files on disk), capability-clean privilege transitions without nested `sudo`, sterile per-bunker D-Bus mini-buses, ephemeral RAM `PATH` shims for desktop URL openers, `127.0.0.53` stub forwarding for Snap browsers, and live `rtnetlink` / `/proc/*/ns/net` monitoring with instant `SIGSTOP`/`SIGCONT`/`SIGKILL` process control so stalled WireGuard handshakes or stray processes are visible at a glance.
+Over months of daily operation, maintaining that workstation setup meant incrementally solving each operational corner case described in Sections 2 through 6: offline boot deadlocks, host-side endpoint DNS re-resolution and roaming recovery, ChaCha20-encrypted credential storage at rest (replacing plaintext `.env` files on disk), capability-clean privilege transitions without nested `sudo`, sterile per-bunker D-Bus mini-buses, narrow Wayland `StatusNotifierItem` tray bridging, ephemeral RAM `PATH` shims for desktop URL openers, `127.0.0.53` stub forwarding for Snap browsers, and live `rtnetlink` / `/proc/*/ns/net` monitoring with instant `SIGSTOP`/`SIGCONT` and graceful `SIGTERM`/`SIGKILL` process control so stalled WireGuard handshakes or stray processes are visible at a glance.
 
-Eventually, those scripts, wrappers, and units outgrew NixOS-only glue and were consolidated into a small privilege-separated Rust daemon (`bunkerd`) and unprivileged user-space clients (`bunker` CLI and `bunker-ui`) running across both NixOS and standard FHS distributions (`systemd`, `runit`, `SysVinit`, `SELinux Enforcing`, and Snap). Along the way, the engine expanded beyond VPNs to include autonomous **Air-Gap (`lo`-only)** namespaces for local AI models and offline tools — requiring no VPN subscription at all — and a built-in `bunker doctor` readiness audit. The entire kernel isolation engine and CLI (`bunkerd` + `bunker`) are published as **Open Core** with full functional parity and zero bunker limits, while the optional Pro Edition adds the `bunker-ui` desktop control plane and `bunker top` live TUI.
+Eventually, those scripts, wrappers, and units outgrew NixOS-only glue and were consolidated into a small privilege-separated Rust daemon (`bunkerd`) and unprivileged user-space clients (`bunker` CLI and `bunker-ui`) running across both NixOS and standard FHS distributions (`systemd`, `runit`, `SysVinit`, `SELinux Enforcing`, and Snap). Along the way, the engine expanded beyond VPNs to include autonomous **Air-Gap (`lo`-only)** namespaces for local AI models and offline tools (requiring no VPN subscription at all) and a built-in `bunker doctor` readiness audit. The entire kernel isolation engine and CLI (`bunkerd` + `bunker`) are published as **Open Core** with full functional parity and zero bunker limits, while the optional Pro Edition adds the `bunker-ui` desktop dashboard and system tray monitor alongside the `bunker top` live TUI.
 
 We are also continuing directly along the path outlined at the top of this section: upcoming releases add kernel **Landlock LSM** single-folder filesystem jails and live DNS/`nftables` domain allow-lists for AI coding agents (`v1.3.0`), followed by a dynamic primary desktop session bunker in `netns: desktop` (`v2.0.0`).
 
-We tried to lay out as thoroughly and transparently as possible how BunkerDesk works in broad strokes, where its design grew from, and every technical pitfall along the path — including how to build and run the entire isolation model yourself without using our software at all.
+We tried to lay out as thoroughly and transparently as possible how BunkerDesk works in broad strokes, where its design grew from, and every technical pitfall along the path, including how to build and run the entire isolation model yourself without using our software at all.
 
 ---
 

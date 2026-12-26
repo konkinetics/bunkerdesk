@@ -1760,6 +1760,9 @@ fn main() -> Result<()> {
         "snap-dbus-proxy" => {
             return adapters::snap_dbus_proxy::handle_snap_dbus_proxy_cmd(&raw_args[1..]);
         }
+        "sni-dbus-bridge" => {
+            return adapters::sni_dbus_bridge::run_sni_dbus_bridge_cli(&raw_args[1..]);
+        }
         _ => {}
     }
 

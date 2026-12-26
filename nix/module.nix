@@ -40,7 +40,7 @@ in
         "pro"
       ];
       default = "open-core";
-      description = "Select 'open-core' (compiled from public Rust source) or 'pro' (official pre-built Pro Edition binary bundle including bunker-ui, bunker top, and bunker license under EULA v2.4).";
+      description = "Select 'open-core' (compiled from public Rust source) or 'pro' (official pre-built Pro Edition binary bundle including bunker-ui, bunker top, and bunker license under EULA v2.5).";
     };
 
     proTarball = lib.mkOption {
@@ -166,7 +166,7 @@ in
       text = ''
         [Desktop Entry]
         Name=BunkerDesk
-        Comment=Zero-Trust Topological VPN & Air-Gap Isolation
+        Comment=Per-application network namespace and WireGuard orchestrator
         Exec=${cfg.package}/bin/bunker-ui --tray
         Icon=bunkerdesk
         Terminal=false

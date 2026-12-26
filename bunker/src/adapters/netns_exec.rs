@@ -1868,6 +1868,95 @@ fn find_dbus_daemon_binary(bunker_env: &[(String, String)]) -> Option<PathBuf> {
     None
 }
 
+/// Determines whether the Wayland SNI D-Bus bridge should be auto-spawned.
+///
+/// Honors explicit `BUNKERDESK_SNI_BRIDGE` overrides (`1`/`true`/`on`/`yes` -> `true`,
+/// `0`/`false`/`off`/`no` -> `false`, case-insensitive). Defaults to `true` iff a non-empty
+/// `WAYLAND_DISPLAY` is present in `bunker_env` or the current process environment.
+pub(crate) fn should_enable_sni_bridge(bunker_env: &[(String, String)]) -> bool {
+    if let Some((_, raw)) = bunker_env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "BUNKERDESK_SNI_BRIDGE")
+    {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => return true,
+            "0" | "false" | "off" | "no" => return false,
+            _ => {}
+        }
+    } else if let Ok(raw) = std::env::var("BUNKERDESK_SNI_BRIDGE") {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" | "yes" => return true,
+            "0" | "false" | "off" | "no" => return false,
+            _ => {}
+        }
+    }
+
+    if let Some((_, val)) = bunker_env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "WAYLAND_DISPLAY")
+    {
+        return !val.trim().is_empty();
+    }
+    std::env::var("WAYLAND_DISPLAY")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn maybe_spawn_sni_bridge(
+    netns_name: &str,
+    uid: u32,
+    sock_path: &Path,
+    bunker_env: &[(String, String)],
+) {
+    if !should_enable_sni_bridge(bunker_env) {
+        return;
+    }
+    if super::sni_dbus_bridge::is_sni_bridge_locked(sock_path) {
+        return;
+    }
+
+    let env_dbus = bunker_env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "BUNKERDESK_HOST_DBUS_ADDRESS")
+        .or_else(|| {
+            bunker_env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "DBUS_SESSION_BUS_ADDRESS")
+        })
+        .map(|(_, v)| v.as_str());
+
+    let Some(host_bus_path) = super::snap_dbus_proxy::extract_host_dbus_socket_path(env_dbus, uid)
+    else {
+        return;
+    };
+    if host_bus_path == sock_path {
+        return;
+    }
+    let Ok(self_exe) = std::env::current_exe() else {
+        return;
+    };
+
+    let mut bridge_cmd = Command::new(self_exe);
+    bridge_cmd
+        .arg("sni-dbus-bridge")
+        .arg("--netns")
+        .arg(netns_name)
+        .arg("--bunker-bus")
+        .arg(sock_path)
+        .arg("--host-bus")
+        .arg(&host_bus_path)
+        .arg("--daemonize")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_clear();
+    let _ = bridge_cmd.status();
+}
+
 /// Ensures a shared per-bunker isolated `dbus-daemon` session bus is running inside the current
 /// network namespace and returns its `DBUS_SESSION_BUS_ADDRESS` (`unix:path=...`).
 ///
@@ -1915,6 +2004,7 @@ pub(crate) fn ensure_bunker_dbus_daemon(
     }
 
     if UnixStream::connect(&sock_path).is_ok() {
+        maybe_spawn_sni_bridge(netns_name, uid, &sock_path, bunker_env);
         return format!("unix:path={}", sock_path.display());
     }
 
@@ -1938,6 +2028,7 @@ pub(crate) fn ensure_bunker_dbus_daemon(
 
     // Re-check after acquiring lock in case another process started dbus-daemon concurrently
     if UnixStream::connect(&sock_path).is_ok() {
+        maybe_spawn_sni_bridge(netns_name, uid, &sock_path, bunker_env);
         return format!("unix:path={}", sock_path.display());
     }
 
@@ -1971,7 +2062,7 @@ pub(crate) fn ensure_bunker_dbus_daemon(
         .env_clear();
 
     for (k, v) in bunker_env {
-        if k != "DBUS_SESSION_BUS_ADDRESS" {
+        if k != "DBUS_SESSION_BUS_ADDRESS" && k != "BUNKERDESK_HOST_DBUS_ADDRESS" {
             cmd.env(k, v);
         }
     }
@@ -1980,6 +2071,7 @@ pub(crate) fn ensure_bunker_dbus_daemon(
         Ok(status) if status.success() => {
             for _ in 0..50 {
                 if UnixStream::connect(&sock_path).is_ok() {
+                    maybe_spawn_sni_bridge(netns_name, uid, &sock_path, bunker_env);
                     return format!("unix:path={}", sock_path.display());
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -2867,7 +2959,7 @@ pub fn enter_netns_and_drop_privs_with_env_file(
         isolation.uses_host_dbus(),
         isolation.minimal_env,
     );
-    if isolation.uses_snap_dbus_proxy() {
+    if mediated_dbus {
         if let Ok(host_dbus) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
             if !host_dbus.is_empty() {
                 env_pairs.push(("BUNKERDESK_HOST_DBUS_ADDRESS".to_string(), host_dbus));
@@ -3010,7 +3102,7 @@ pub fn exec_in_bunker(
         isolation.uses_host_dbus(),
         isolation.minimal_env,
     );
-    if isolation.uses_snap_dbus_proxy() {
+    if mediated_dbus {
         if let Ok(host_dbus) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
             if !host_dbus.is_empty() {
                 desktop_env.push(("BUNKERDESK_HOST_DBUS_ADDRESS".to_string(), host_dbus));
@@ -4849,5 +4941,38 @@ EMPTY_VAL=
             fs::canonicalize(&second_dir).unwrap(),
         ];
         assert_eq!(collected, expected);
+    }
+
+    #[test]
+    fn test_should_enable_sni_bridge() {
+        for truthy in ["1", "true", "TRUE", "on", "yes"] {
+            let env = vec![
+                ("BUNKERDESK_SNI_BRIDGE".to_string(), truthy.to_string()),
+                ("WAYLAND_DISPLAY".to_string(), String::new()),
+            ];
+            assert!(should_enable_sni_bridge(&env), "truthy={truthy}");
+        }
+
+        for falsy in ["0", "false", "FALSE", "off", "no"] {
+            let env = vec![
+                ("BUNKERDESK_SNI_BRIDGE".to_string(), falsy.to_string()),
+                ("WAYLAND_DISPLAY".to_string(), "wayland-0".to_string()),
+            ];
+            assert!(!should_enable_sni_bridge(&env), "falsy={falsy}");
+        }
+
+        // Default follows WAYLAND_DISPLAY in bunker_env.
+        let wayland_on = vec![("WAYLAND_DISPLAY".to_string(), "wayland-1".to_string())];
+        assert!(should_enable_sni_bridge(&wayland_on));
+
+        let wayland_empty = vec![("WAYLAND_DISPLAY".to_string(), "   ".to_string())];
+        assert!(!should_enable_sni_bridge(&wayland_empty));
+
+        // Unknown override falls through to WAYLAND_DISPLAY.
+        let unknown = vec![
+            ("BUNKERDESK_SNI_BRIDGE".to_string(), "maybe".to_string()),
+            ("WAYLAND_DISPLAY".to_string(), "wayland-0".to_string()),
+        ];
+        assert!(should_enable_sni_bridge(&unknown));
     }
 }

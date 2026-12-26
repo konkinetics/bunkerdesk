@@ -1,7 +1,7 @@
-.\" BunkerDesk CLI manual page (v1.2.0)
-.TH BUNKER 1 "December 2026" "BunkerDesk 1.2.0" "User Commands"
+.\" BunkerDesk CLI manual page (v1.2.1)
+.TH BUNKER 1 "December 2026" "BunkerDesk 1.2.1" "User Commands"
 .SH NAME
-bunker \- Zero-Trust Topological VPN & Air-Gap Isolation CLI
+bunker \- Per-application network namespace and WireGuard orchestrator CLI
 .SH SYNOPSIS
 .B bunker
 .I COMMAND
@@ -14,7 +14,7 @@ bunker \- Zero-Trust Topological VPN & Air-Gap Isolation CLI
 [\fICOMMAND\fR]
 .SH DESCRIPTION
 .B bunker
-is the unprivileged command-line client and Zero-Trust execution gateway for BunkerDesk.
+is the unprivileged command-line client and execution gateway for BunkerDesk.
 It communicates with
 .BR bunkerd (8)
 over a permission-restricted Unix Domain Socket to provision, inspect, and control Linux
@@ -27,7 +27,7 @@ enter the target network namespace (\fBCLONE_NEWNET\fR), build a private read-on
 the isolated \fIresolv.conf\fR while masking host NSS/DNS sockets across resolver restarts, permanently and irreversibly drop all root privileges back
 to the calling user (\fBinitgroups\fR, \fBsetresgid\fR, \fBsetresuid\fR,
 \fBPR_SET_NO_NEW_PRIVS\fR), and apply per-bunker XDG/browser profile isolation, a sterile
-per-bunker D-Bus session bus, and ephemeral RAM web-link opener shims so clicked HTTP/HTTPS
+per-bunker D-Bus session bus (with a narrow Wayland \fBStatusNotifierItem\fR system tray bridge), and ephemeral RAM web-link opener shims so clicked HTTP/HTTPS
 links stay inside the same bunker.
 .SH COMMANDS
 .SS Monitoring & Diagnostics
@@ -115,8 +115,8 @@ the declarative NixOS module configuration.
 tunnel health, locale-aware local timestamps, and running process trees (default: \fB2\fR s).
 .TP
 .B license [\fBstatus\fR | \fBactivate\fR \fIpath.lic\fR]
-\fI(Pro Edition)\fR Verify the active 100% offline Ed25519 Pro license (valid for up to 3
-devices per key under EULA v2.4; expiration checked against strict \fBUTC YYYY\-MM\-DD\fR)
+\fI(Pro Edition)\fR Verify the active offline Ed25519 Pro license (valid for up to 3
+devices per key under EULA v2.5; expiration checked against strict \fBUTC YYYY\-MM\-DD\fR)
 or install a new \fB.lic\fR key into \fI~/.config/bunkerdesk/pro.lic\fR (\fB0600\fR).
 .SH EXEC ISOLATION OPTIONS
 .TP
@@ -126,7 +126,7 @@ Target bunker namespace (default: \fBvpn\fR).
 .B \-\-host\-profile
 Disable per-bunker XDG and browser profile redirection so messengers, torrent clients,
 email clients, and desktop wallets use existing host data while retaining network,
-sterile D-Bus, and web-link containment.
+sterile D-Bus, and in-bunker URL routing.
 .TP
 .B \-\-no\-dbus
 Block D-Bus hermetically (\fIunix:path=/dev/null\fR) without spawning a per-bunker
@@ -165,6 +165,11 @@ Explicit path override for the offline Pro \fB.lic\fR key (checked before
 .B BUNKERDESK_BROWSER
 Browser binary name or path launched inside the bunker when a sandboxed application
 opens an \fBhttp://\fR or \fBhttps://\fR link.
+.TP
+.B BUNKERDESK_SNI_BRIDGE
+Force-enable (\fB1\fR/\fBtrue\fR/\fBon\fR/\fByes\fR) or disable (\fB0\fR/\fBfalse\fR/\fBoff\fR/\fBno\fR) the narrow D-Bus
+\fBStatusNotifierItem\fR system tray bridge alongside the per-bunker session bus (enabled
+automatically when \fBWAYLAND_DISPLAY\fR is set; dormant by default on X11).
 .TP
 .B BUNKER_SOCKET
 Override the \fBbunkerd\fR Unix domain socket path (default: \fI/run/bunkerdesk/daemon.sock\fR).

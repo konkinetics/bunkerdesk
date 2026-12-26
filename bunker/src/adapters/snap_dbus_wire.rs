@@ -17,6 +17,31 @@ pub const MSG_TYPE_ERROR: u8 = 3;
 /// D-Bus message type: `SIGNAL`.
 pub const MSG_TYPE_SIGNAL: u8 = 4;
 
+/// D-Bus header flag: `NO_AUTO_START` (`0x02`).
+pub const DBUS_FLAG_NO_AUTO_START: u8 = 0x02;
+
+/// Object path for `StatusNotifierWatcher`.
+pub const SNI_WATCHER_PATH: &str = "/StatusNotifierWatcher";
+/// Standard object path for `StatusNotifierItem`.
+pub const SNI_ITEM_PATH: &str = "/StatusNotifierItem";
+
+/// Interface: `org.kde.StatusNotifierWatcher`.
+pub const IFACE_KDE_SNI_WATCHER: &str = "org.kde.StatusNotifierWatcher";
+/// Interface: `org.freedesktop.StatusNotifierWatcher`.
+pub const IFACE_FDO_SNI_WATCHER: &str = "org.freedesktop.StatusNotifierWatcher";
+/// Interface: `org.kde.StatusNotifierItem`.
+pub const IFACE_KDE_SNI_ITEM: &str = "org.kde.StatusNotifierItem";
+/// Interface: `org.freedesktop.StatusNotifierItem`.
+pub const IFACE_FDO_SNI_ITEM: &str = "org.freedesktop.StatusNotifierItem";
+/// Interface: `com.canonical.dbusmenu`.
+pub const IFACE_DBUSMENU: &str = "com.canonical.dbusmenu";
+/// Interface: `org.freedesktop.DBus.Properties`.
+pub const IFACE_DBUS_PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+/// Interface: `org.freedesktop.DBus.Introspectable`.
+pub const IFACE_DBUS_INTROSPECTABLE: &str = "org.freedesktop.DBus.Introspectable";
+/// Interface: `org.freedesktop.DBus.Peer`.
+pub const IFACE_DBUS_PEER: &str = "org.freedesktop.DBus.Peer";
+
 const HEADER_FIXED_LEN: usize = 16;
 
 const HEADER_FIELD_PATH: u8 = 1;
@@ -763,6 +788,474 @@ pub fn build_dbus_error_reply(
     assemble_le_message(MSG_TYPE_ERROR, 0, serial, &fields, &body)
 }
 
+/// Parameters for rewriting a D-Bus wire frame header without re-encoding its body slice.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DbusHeaderRewrite<'a> {
+    /// New non-zero message serial number.
+    pub serial: u32,
+    /// Optional replacement object path (`HEADER_FIELD_PATH`); `None` preserves existing.
+    pub path: Option<&'a str>,
+    /// Optional replacement reply serial (`HEADER_FIELD_REPLY_SERIAL`); `None` preserves existing.
+    pub reply_serial: Option<u32>,
+    /// Optional replacement destination bus name (`HEADER_FIELD_DESTINATION`); `None` preserves existing.
+    pub destination: Option<&'a str>,
+}
+
+/// Policy classification for an inbound host-to-bunker SNI D-Bus call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SniHostToBunkerDecision {
+    /// Allowed to be forwarded into the bunker.
+    Allow,
+    /// Answer locally with an empty `METHOD_RETURN` (`org.freedesktop.DBus.Peer.Ping`).
+    ReplyPing,
+    /// Reject with `org.freedesktop.DBus.Error.AccessDenied`.
+    DenyAccess,
+}
+
+/// Rewrites a D-Bus message header without re-encoding the body slice (`body_offset..total_len`).
+///
+/// Preserves the original endianness, sets `NO_AUTO_START` (`0x02`) on `METHOD_CALL` frames,
+/// applies `serial` / `path` / `reply_serial` / `destination` overrides, strips `sender` and
+/// `unix_fds`, and aligns the header fields array to an 8-byte boundary before copying the body.
+///
+/// # Errors
+///
+/// Returns an error if `rewrite.serial` is zero, `msg` is shorter than `header.frame.total_len`,
+/// or the rewritten frame exceeds `MAX_DBUS_MSG_BYTES`.
+pub fn rewrite_dbus_frame_header(
+    msg: &[u8],
+    header: &DbusMessageHeader,
+    rewrite: DbusHeaderRewrite<'_>,
+) -> Result<Vec<u8>> {
+    ensure!(rewrite.serial != 0, "D-Bus message serial must be non-zero");
+    ensure!(
+        msg.len() >= header.frame.total_len,
+        "D-Bus message truncated ({} < {})",
+        msg.len(),
+        header.frame.total_len
+    );
+
+    let endian = header.frame.endianness;
+    let body = &msg[header.frame.body_offset..header.frame.total_len];
+    let flags = if header.frame.msg_type == MSG_TYPE_METHOD_CALL {
+        header.frame.flags | DBUS_FLAG_NO_AUTO_START
+    } else {
+        header.frame.flags
+    };
+
+    let mut fields = Vec::new();
+    if let Some(path) = rewrite.path.or(header.path.as_deref()) {
+        write_header_string_endian(&mut fields, HEADER_FIELD_PATH, "o", path, endian);
+    }
+    if let Some(iface) = header.interface.as_deref() {
+        write_header_string_endian(&mut fields, HEADER_FIELD_INTERFACE, "s", iface, endian);
+    }
+    if let Some(member) = header.member.as_deref() {
+        write_header_string_endian(&mut fields, HEADER_FIELD_MEMBER, "s", member, endian);
+    }
+    if let Some(error_name) = header.error_name.as_deref() {
+        write_header_string_endian(
+            &mut fields,
+            HEADER_FIELD_ERROR_NAME,
+            "s",
+            error_name,
+            endian,
+        );
+    }
+    if let Some(reply_serial) = rewrite.reply_serial.or(header.reply_serial) {
+        write_header_u32_endian(&mut fields, HEADER_FIELD_REPLY_SERIAL, reply_serial, endian);
+    }
+    if let Some(dest) = rewrite.destination.or(header.destination.as_deref()) {
+        write_header_string_endian(&mut fields, HEADER_FIELD_DESTINATION, "s", dest, endian);
+    }
+    // `sender` and `unix_fds` are intentionally stripped.
+    if let Some(sig) = header.signature.as_deref() {
+        write_header_signature_endian(&mut fields, HEADER_FIELD_SIGNATURE, sig);
+    }
+
+    assemble_message_endian(
+        endian,
+        header.frame.msg_type,
+        flags,
+        rewrite.serial,
+        &fields,
+        body,
+    )
+}
+
+/// Returns `true` if `iface` is one of the SNI/DBusMenu interfaces allowed through the bridge.
+pub fn is_allowed_sni_interface(iface: &str) -> bool {
+    matches!(
+        iface,
+        IFACE_KDE_SNI_ITEM
+            | IFACE_FDO_SNI_ITEM
+            | IFACE_DBUSMENU
+            | IFACE_DBUS_PROPERTIES
+            | IFACE_DBUS_INTROSPECTABLE
+    )
+}
+
+/// Classifies an inbound host-to-bunker D-Bus `METHOD_CALL` for the Wayland SNI bridge.
+///
+/// Only `org.kde.StatusNotifierItem`, `org.freedesktop.StatusNotifierItem`,
+/// `com.canonical.dbusmenu`, `org.freedesktop.DBus.Properties`, and
+/// `org.freedesktop.DBus.Introspectable` are allowed (plus `org.freedesktop.DBus.Peer.Ping`
+/// answered locally). Frames with `unix_fds > 0` or any other interface (such as
+/// `org.freedesktop.Application`, portals, or `systemd1`) are rejected with `DenyAccess`.
+pub fn classify_sni_host_to_bunker_call(
+    msg: &[u8],
+    header: &DbusMessageHeader,
+) -> SniHostToBunkerDecision {
+    if header.unix_fds.unwrap_or(0) > 0 {
+        return SniHostToBunkerDecision::DenyAccess;
+    }
+    if header.frame.msg_type != MSG_TYPE_METHOD_CALL {
+        return SniHostToBunkerDecision::DenyAccess;
+    }
+    let Some(iface) = header.interface.as_deref() else {
+        return SniHostToBunkerDecision::DenyAccess;
+    };
+    if iface == IFACE_DBUS_PEER && header.member.as_deref() == Some("Ping") {
+        return SniHostToBunkerDecision::ReplyPing;
+    }
+    if !is_allowed_sni_interface(iface) {
+        return SniHostToBunkerDecision::DenyAccess;
+    }
+    if iface == IFACE_DBUS_PROPERTIES {
+        let sig = header.signature.as_deref();
+        let target_iface = match (header.member.as_deref(), sig) {
+            (Some("Get"), Some("ss")) | (Some("Set"), Some("ssv")) => {
+                parse_two_strings_body_first(msg, header)
+            }
+            (Some("GetAll"), Some("s")) => parse_single_string_body(msg, header),
+            _ => return SniHostToBunkerDecision::DenyAccess,
+        };
+        let Some(target) = target_iface else {
+            return SniHostToBunkerDecision::DenyAccess;
+        };
+        if !matches!(
+            target.as_str(),
+            IFACE_KDE_SNI_ITEM | IFACE_FDO_SNI_ITEM | IFACE_DBUSMENU
+        ) {
+            return SniHostToBunkerDecision::DenyAccess;
+        }
+    }
+    SniHostToBunkerDecision::Allow
+}
+
+/// Returns `true` if a bunker-to-host D-Bus signal is allowed through the Wayland SNI bridge.
+///
+/// Only `org.kde.StatusNotifierItem`, `org.freedesktop.StatusNotifierItem`,
+/// `com.canonical.dbusmenu`, and `org.freedesktop.DBus.Properties.PropertiesChanged` signals
+/// with zero attached Unix file descriptors are permitted.
+pub fn is_allowed_sni_bunker_to_host_signal(msg: &[u8], header: &DbusMessageHeader) -> bool {
+    if header.frame.msg_type != MSG_TYPE_SIGNAL || header.unix_fds.unwrap_or(0) > 0 {
+        return false;
+    }
+    match header.interface.as_deref() {
+        Some(IFACE_KDE_SNI_ITEM | IFACE_FDO_SNI_ITEM | IFACE_DBUSMENU) => true,
+        Some(IFACE_DBUS_PROPERTIES) if header.member.as_deref() == Some("PropertiesChanged") => {
+            if let Some(target) = parse_leading_string_body(msg, header) {
+                matches!(
+                    target.as_str(),
+                    IFACE_KDE_SNI_ITEM | IFACE_FDO_SNI_ITEM | IFACE_DBUSMENU
+                )
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Parses `(interface_name, property_name)` from a `Properties.Get` (`"ss"`) body.
+pub fn parse_properties_get_body(
+    msg: &[u8],
+    header: &DbusMessageHeader,
+) -> Option<(String, String)> {
+    if header.signature.as_deref() != Some("ss") || msg.len() < header.frame.total_len {
+        return None;
+    }
+    let mut cursor = header.frame.body_offset;
+    let end = header.frame.total_len;
+    let endian = header.frame.endianness;
+    let iface = read_string_u32(msg, &mut cursor, end, endian).ok()?;
+    let prop = read_string_u32(msg, &mut cursor, end, endian).ok()?;
+    Some((iface, prop))
+}
+
+/// Parses `(name, old_owner, new_owner)` from a `NameOwnerChanged` (`"sss"`) signal body.
+pub fn parse_name_owner_changed_body(
+    msg: &[u8],
+    header: &DbusMessageHeader,
+) -> Option<(String, String, String)> {
+    if header.signature.as_deref() != Some("sss") || msg.len() < header.frame.total_len {
+        return None;
+    }
+    let mut cursor = header.frame.body_offset;
+    let end = header.frame.total_len;
+    let endian = header.frame.endianness;
+    let name = read_string_u32(msg, &mut cursor, end, endian).ok()?;
+    let old_owner = read_string_u32(msg, &mut cursor, end, endian).ok()?;
+    let new_owner = read_string_u32(msg, &mut cursor, end, endian).ok()?;
+    Some((name, old_owner, new_owner))
+}
+
+fn parse_two_strings_body_first(msg: &[u8], header: &DbusMessageHeader) -> Option<String> {
+    if msg.len() < header.frame.total_len {
+        return None;
+    }
+    let sig = header.signature.as_deref()?;
+    if !sig.starts_with('s') {
+        return None;
+    }
+    let mut cursor = header.frame.body_offset;
+    read_string_u32(
+        msg,
+        &mut cursor,
+        header.frame.total_len,
+        header.frame.endianness,
+    )
+    .ok()
+}
+
+fn parse_leading_string_body(msg: &[u8], header: &DbusMessageHeader) -> Option<String> {
+    parse_two_strings_body_first(msg, header)
+}
+
+/// Builds a little-endian empty `METHOD_RETURN` message (no body, no signature).
+///
+/// # Errors
+///
+/// Returns an error if `serial` is zero or message assembly fails.
+pub fn build_empty_method_return(
+    serial: u32,
+    reply_serial: u32,
+    destination: Option<&str>,
+    sender: Option<&str>,
+) -> Result<Vec<u8>> {
+    let mut fields = Vec::new();
+    write_header_u32_le(&mut fields, HEADER_FIELD_REPLY_SERIAL, reply_serial);
+    if let Some(dest) = destination {
+        write_header_string_le(&mut fields, HEADER_FIELD_DESTINATION, "s", dest);
+    }
+    if let Some(snd) = sender {
+        write_header_string_le(&mut fields, HEADER_FIELD_SENDER, "s", snd);
+    }
+    assemble_le_message(MSG_TYPE_METHOD_RETURN, 0, serial, &fields, &[])
+}
+
+/// Builds a synthetic `METHOD_RETURN` for `StatusNotifierWatcher`'s `Properties.Get`.
+///
+/// Supports:
+/// - `IsStatusNotifierHostRegistered` -> variant `"b"` = `true`
+/// - `ProtocolVersion` -> variant `"i"` = `0i32`
+/// - `RegisteredStatusNotifierItems` -> variant `"as"` = `[]`
+///
+/// Returns `Ok(None)` if `property_name` is unknown.
+///
+/// # Errors
+///
+/// Returns an error if message assembly fails.
+pub fn build_sni_watcher_property_get_reply(
+    serial: u32,
+    reply_serial: u32,
+    destination: Option<&str>,
+    property_name: &str,
+) -> Result<Option<Vec<u8>>> {
+    let mut body = Vec::new();
+    match property_name {
+        "IsStatusNotifierHostRegistered" => {
+            write_signature_le(&mut body, "b");
+            pad_to_4(&mut body);
+            body.extend_from_slice(&1u32.to_le_bytes());
+        }
+        "ProtocolVersion" => {
+            write_signature_le(&mut body, "i");
+            pad_to_4(&mut body);
+            body.extend_from_slice(&0i32.to_le_bytes());
+        }
+        "RegisteredStatusNotifierItems" => {
+            write_signature_le(&mut body, "as");
+            pad_to_4(&mut body);
+            body.extend_from_slice(&0u32.to_le_bytes());
+        }
+        _ => return Ok(None),
+    }
+
+    let mut fields = Vec::new();
+    write_header_u32_le(&mut fields, HEADER_FIELD_REPLY_SERIAL, reply_serial);
+    if let Some(dest) = destination {
+        write_header_string_le(&mut fields, HEADER_FIELD_DESTINATION, "s", dest);
+    }
+    write_header_signature_le(&mut fields, HEADER_FIELD_SIGNATURE, "v");
+
+    assemble_le_message(MSG_TYPE_METHOD_RETURN, 0, serial, &fields, &body).map(Some)
+}
+
+/// Builds a synthetic `METHOD_RETURN` for `StatusNotifierWatcher`'s `Properties.GetAll` (`a{sv}`).
+///
+/// Contains:
+/// - `IsStatusNotifierHostRegistered` = `true` (`b`)
+/// - `ProtocolVersion` = `0i32` (`i`)
+/// - `RegisteredStatusNotifierItems` = `[]` (`as`)
+///
+/// # Errors
+///
+/// Returns an error if message assembly fails.
+pub fn build_sni_watcher_get_all_reply(
+    serial: u32,
+    reply_serial: u32,
+    destination: Option<&str>,
+) -> Result<Vec<u8>> {
+    let mut dict = Vec::new();
+
+    pad_to_8(&mut dict);
+    write_string_u32_le(&mut dict, "IsStatusNotifierHostRegistered");
+    write_signature_le(&mut dict, "b");
+    pad_to_4(&mut dict);
+    dict.extend_from_slice(&1u32.to_le_bytes());
+
+    pad_to_8(&mut dict);
+    write_string_u32_le(&mut dict, "ProtocolVersion");
+    write_signature_le(&mut dict, "i");
+    pad_to_4(&mut dict);
+    dict.extend_from_slice(&0i32.to_le_bytes());
+
+    pad_to_8(&mut dict);
+    write_string_u32_le(&mut dict, "RegisteredStatusNotifierItems");
+    write_signature_le(&mut dict, "as");
+    pad_to_4(&mut dict);
+    dict.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&(dict.len() as u32).to_le_bytes());
+    pad_to_8(&mut body);
+    body.extend_from_slice(&dict);
+
+    let mut fields = Vec::new();
+    write_header_u32_le(&mut fields, HEADER_FIELD_REPLY_SERIAL, reply_serial);
+    if let Some(dest) = destination {
+        write_header_string_le(&mut fields, HEADER_FIELD_DESTINATION, "s", dest);
+    }
+    write_header_signature_le(&mut fields, HEADER_FIELD_SIGNATURE, "a{sv}");
+
+    assemble_le_message(MSG_TYPE_METHOD_RETURN, 0, serial, &fields, &body)
+}
+
+/// Introspection XML returned for `/StatusNotifierWatcher`.
+pub const SNI_WATCHER_INTROSPECT_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
+"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+<node>
+  <interface name="org.kde.StatusNotifierWatcher">
+    <method name="RegisterStatusNotifierItem">
+      <arg name="service" type="s" direction="in"/>
+    </method>
+    <method name="RegisterStatusNotifierHost">
+      <arg name="service" type="s" direction="in"/>
+    </method>
+    <property name="RegisteredStatusNotifierItems" type="as" access="read"/>
+    <property name="IsStatusNotifierHostRegistered" type="b" access="read"/>
+    <property name="ProtocolVersion" type="i" access="read"/>
+  </interface>
+  <interface name="org.freedesktop.StatusNotifierWatcher">
+    <method name="RegisterStatusNotifierItem">
+      <arg name="service" type="s" direction="in"/>
+    </method>
+    <method name="RegisterStatusNotifierHost">
+      <arg name="service" type="s" direction="in"/>
+    </method>
+    <property name="RegisteredStatusNotifierItems" type="as" access="read"/>
+    <property name="IsStatusNotifierHostRegistered" type="b" access="read"/>
+    <property name="ProtocolVersion" type="i" access="read"/>
+  </interface>
+  <interface name="org.freedesktop.DBus.Properties">
+    <method name="Get">
+      <arg name="interface_name" type="s" direction="in"/>
+      <arg name="property_name" type="s" direction="in"/>
+      <arg name="value" type="v" direction="out"/>
+    </method>
+    <method name="GetAll">
+      <arg name="interface_name" type="s" direction="in"/>
+      <arg name="properties" type="a{sv}" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Introspectable">
+    <method name="Introspect">
+      <arg name="xml_data" type="s" direction="out"/>
+    </method>
+  </interface>
+  <interface name="org.freedesktop.DBus.Peer">
+    <method name="Ping"/>
+  </interface>
+</node>
+"#;
+
+/// Builds a synthetic `METHOD_RETURN` for `org.freedesktop.DBus.Introspectable.Introspect`
+/// on `/StatusNotifierWatcher`.
+///
+/// # Errors
+///
+/// Returns an error if message assembly fails.
+pub fn build_sni_watcher_introspect_reply(
+    serial: u32,
+    reply_serial: u32,
+    destination: Option<&str>,
+) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    write_string_u32_le(&mut body, SNI_WATCHER_INTROSPECT_XML);
+
+    let mut fields = Vec::new();
+    write_header_u32_le(&mut fields, HEADER_FIELD_REPLY_SERIAL, reply_serial);
+    if let Some(dest) = destination {
+        write_header_string_le(&mut fields, HEADER_FIELD_DESTINATION, "s", dest);
+    }
+    write_header_signature_le(&mut fields, HEADER_FIELD_SIGNATURE, "s");
+
+    assemble_le_message(MSG_TYPE_METHOD_RETURN, 0, serial, &fields, &body)
+}
+
+/// Builds a little-endian `METHOD_CALL` with optional string/u32 body helpers used by the SNI bridge.
+///
+/// # Errors
+///
+/// Returns an error if `serial` is zero or the resulting message exceeds `MAX_DBUS_MSG_BYTES`.
+pub fn build_method_call_le(
+    serial: u32,
+    destination: &str,
+    path: &str,
+    interface: &str,
+    member: &str,
+    signature: Option<&str>,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    let mut fields = Vec::new();
+    write_header_string_le(&mut fields, HEADER_FIELD_PATH, "o", path);
+    write_header_string_le(&mut fields, HEADER_FIELD_INTERFACE, "s", interface);
+    write_header_string_le(&mut fields, HEADER_FIELD_MEMBER, "s", member);
+    write_header_string_le(&mut fields, HEADER_FIELD_DESTINATION, "s", destination);
+    if let Some(sig) = signature {
+        write_header_signature_le(&mut fields, HEADER_FIELD_SIGNATURE, sig);
+    }
+    assemble_le_message(MSG_TYPE_METHOD_CALL, 0, serial, &fields, body)
+}
+
+/// Encodes a single D-Bus string (`"s"`) argument in little-endian wire format.
+pub fn encode_single_string_body_le(s: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    write_string_u32_le(&mut body, s);
+    body
+}
+
+/// Encodes a `RequestName` (`"su"`) body in little-endian wire format.
+pub fn encode_request_name_body_le(name: &str, flags: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    write_string_u32_le(&mut body, name);
+    pad_to_4(&mut body);
+    body.extend_from_slice(&flags.to_le_bytes());
+    body
+}
+
 fn sanitize_dbus_path_component(raw: &str) -> String {
     raw.chars()
         .map(|c| {
@@ -906,12 +1399,22 @@ fn skip_simple_variant(
     }
 }
 
-fn write_string_u32_le(buf: &mut Vec<u8>, s: &str) {
+fn write_u32_endian(buf: &mut Vec<u8>, val: u32, endian: Endianness) {
     pad_to_4(buf);
-    let len = s.len() as u32;
-    buf.extend_from_slice(&len.to_le_bytes());
+    match endian {
+        Endianness::Little => buf.extend_from_slice(&val.to_le_bytes()),
+        Endianness::Big => buf.extend_from_slice(&val.to_be_bytes()),
+    }
+}
+
+fn write_string_u32_endian(buf: &mut Vec<u8>, s: &str, endian: Endianness) {
+    write_u32_endian(buf, s.len() as u32, endian);
     buf.extend_from_slice(s.as_bytes());
     buf.push(0);
+}
+
+fn write_string_u32_le(buf: &mut Vec<u8>, s: &str) {
+    write_string_u32_endian(buf, s, Endianness::Little);
 }
 
 fn write_signature_le(buf: &mut Vec<u8>, sig: &str) {
@@ -921,29 +1424,47 @@ fn write_signature_le(buf: &mut Vec<u8>, sig: &str) {
     buf.push(0);
 }
 
-fn write_header_string_le(buf: &mut Vec<u8>, code: u8, sig: &str, val: &str) {
+fn write_header_string_endian(
+    buf: &mut Vec<u8>,
+    code: u8,
+    sig: &str,
+    val: &str,
+    endian: Endianness,
+) {
     pad_to_8(buf);
     buf.push(code);
     write_signature_le(buf, sig);
-    write_string_u32_le(buf, val);
+    write_string_u32_endian(buf, val, endian);
 }
 
-fn write_header_u32_le(buf: &mut Vec<u8>, code: u8, val: u32) {
+fn write_header_string_le(buf: &mut Vec<u8>, code: u8, sig: &str, val: &str) {
+    write_header_string_endian(buf, code, sig, val, Endianness::Little);
+}
+
+fn write_header_u32_endian(buf: &mut Vec<u8>, code: u8, val: u32, endian: Endianness) {
     pad_to_8(buf);
     buf.push(code);
     write_signature_le(buf, "u");
-    pad_to_4(buf);
-    buf.extend_from_slice(&val.to_le_bytes());
+    write_u32_endian(buf, val, endian);
 }
 
-fn write_header_signature_le(buf: &mut Vec<u8>, code: u8, val: &str) {
+fn write_header_u32_le(buf: &mut Vec<u8>, code: u8, val: u32) {
+    write_header_u32_endian(buf, code, val, Endianness::Little);
+}
+
+fn write_header_signature_endian(buf: &mut Vec<u8>, code: u8, val: &str) {
     pad_to_8(buf);
     buf.push(code);
     write_signature_le(buf, "g");
     write_signature_le(buf, val);
 }
 
-fn assemble_le_message(
+fn write_header_signature_le(buf: &mut Vec<u8>, code: u8, val: &str) {
+    write_header_signature_endian(buf, code, val);
+}
+
+fn assemble_message_endian(
+    endian: Endianness,
     msg_type: u8,
     flags: u8,
     serial: u32,
@@ -965,17 +1486,34 @@ fn assemble_le_message(
     );
 
     let mut out = Vec::with_capacity(total_len);
-    out.push(b'l');
+    out.push(match endian {
+        Endianness::Little => b'l',
+        Endianness::Big => b'B',
+    });
     out.push(msg_type);
     out.push(flags);
     out.push(1);
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&serial.to_le_bytes());
-    out.extend_from_slice(&(fields_len as u32).to_le_bytes());
+    let push_u32 = |buf: &mut Vec<u8>, v: u32| match endian {
+        Endianness::Little => buf.extend_from_slice(&v.to_le_bytes()),
+        Endianness::Big => buf.extend_from_slice(&v.to_be_bytes()),
+    };
+    push_u32(&mut out, body.len() as u32);
+    push_u32(&mut out, serial);
+    push_u32(&mut out, fields_len as u32);
     out.extend_from_slice(fields);
     out.resize(out.len() + header_pad, 0);
     out.extend_from_slice(body);
     Ok(out)
+}
+
+fn assemble_le_message(
+    msg_type: u8,
+    flags: u8,
+    serial: u32,
+    fields: &[u8],
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    assemble_message_endian(Endianness::Little, msg_type, flags, serial, fields, body)
 }
 
 #[cfg(test)]
@@ -1484,5 +2022,459 @@ mod tests {
         });
         let hdr = parse_message_header(&bad_msg).unwrap();
         assert!(parse_request_name_body(&bad_msg, &hdr).is_err());
+    }
+
+    #[test]
+    fn rewrite_header_preserves_endian_body_and_strips_sender_and_fds() {
+        for endian in [Endianness::Little, Endianness::Big] {
+            // Raw opaque body bytes to prove body slice is never re-encoded.
+            let raw_body = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03];
+            let mut fields = Vec::new();
+            write_header_string_endian(
+                &mut fields,
+                HEADER_FIELD_PATH,
+                "o",
+                "/StatusNotifierItem",
+                endian,
+            );
+            write_header_string_endian(
+                &mut fields,
+                HEADER_FIELD_INTERFACE,
+                "s",
+                IFACE_KDE_SNI_ITEM,
+                endian,
+            );
+            write_header_string_endian(&mut fields, HEADER_FIELD_MEMBER, "s", "Activate", endian);
+            write_header_string_endian(
+                &mut fields,
+                HEADER_FIELD_DESTINATION,
+                "s",
+                "org.kde.StatusNotifierItem-123-1",
+                endian,
+            );
+            write_header_string_endian(&mut fields, HEADER_FIELD_SENDER, "s", ":1.999", endian);
+            write_header_u32_endian(&mut fields, HEADER_FIELD_UNIX_FDS, 2, endian);
+            write_header_signature_endian(&mut fields, HEADER_FIELD_SIGNATURE, "ii");
+
+            let orig =
+                assemble_message_endian(endian, MSG_TYPE_METHOD_CALL, 0, 7, &fields, &raw_body)
+                    .unwrap();
+            let orig_hdr = parse_message_header(&orig).unwrap();
+
+            let rewritten = rewrite_dbus_frame_header(
+                &orig,
+                &orig_hdr,
+                DbusHeaderRewrite {
+                    serial: 55,
+                    path: Some("/org/ayatana/NotificationItem/app"),
+                    reply_serial: Some(99),
+                    destination: Some(":1.42"),
+                },
+            )
+            .unwrap();
+            let new_hdr = parse_message_header(&rewritten).unwrap();
+            assert_eq!(new_hdr.frame.endianness, endian);
+            assert_eq!(new_hdr.frame.msg_type, MSG_TYPE_METHOD_CALL);
+            assert_eq!(
+                new_hdr.frame.flags & DBUS_FLAG_NO_AUTO_START,
+                DBUS_FLAG_NO_AUTO_START
+            );
+            assert_eq!(new_hdr.frame.serial, 55);
+            assert_eq!(
+                new_hdr.path.as_deref(),
+                Some("/org/ayatana/NotificationItem/app")
+            );
+            assert_eq!(new_hdr.interface.as_deref(), Some(IFACE_KDE_SNI_ITEM));
+            assert_eq!(new_hdr.member.as_deref(), Some("Activate"));
+            assert_eq!(new_hdr.reply_serial, Some(99));
+            assert_eq!(new_hdr.destination.as_deref(), Some(":1.42"));
+            assert_eq!(new_hdr.sender, None);
+            assert_eq!(new_hdr.unix_fds, None);
+            assert_eq!(new_hdr.frame.body_offset % 8, 0);
+            assert_eq!(
+                &rewritten[new_hdr.frame.body_offset..new_hdr.frame.total_len],
+                raw_body.as_slice()
+            );
+        }
+
+        // SIGNAL must NOT have NO_AUTO_START forced.
+        let mut sig_fields = Vec::new();
+        write_header_string_le(&mut sig_fields, HEADER_FIELD_PATH, "o", "/app/item");
+        write_header_string_le(
+            &mut sig_fields,
+            HEADER_FIELD_INTERFACE,
+            "s",
+            IFACE_KDE_SNI_ITEM,
+        );
+        write_header_string_le(&mut sig_fields, HEADER_FIELD_MEMBER, "s", "NewIcon");
+        write_header_string_le(&mut sig_fields, HEADER_FIELD_SENDER, "s", ":1.5");
+        let sig = assemble_le_message(MSG_TYPE_SIGNAL, 0, 1, &sig_fields, &[]).unwrap();
+        let sig_hdr = parse_message_header(&sig).unwrap();
+        let rewritten_sig = rewrite_dbus_frame_header(
+            &sig,
+            &sig_hdr,
+            DbusHeaderRewrite {
+                serial: 9,
+                path: Some(SNI_ITEM_PATH),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let new_sig_hdr = parse_message_header(&rewritten_sig).unwrap();
+        assert_eq!(new_sig_hdr.frame.flags, 0);
+        assert_eq!(new_sig_hdr.sender, None);
+        assert_eq!(new_sig_hdr.path.as_deref(), Some(SNI_ITEM_PATH));
+    }
+
+    #[test]
+    fn sni_watcher_synthetic_replies_parse_cleanly() {
+        let host_reg = build_sni_watcher_property_get_reply(
+            1,
+            10,
+            Some(":1.5"),
+            "IsStatusNotifierHostRegistered",
+        )
+        .unwrap()
+        .unwrap();
+        let hdr = parse_message_header(&host_reg).unwrap();
+        assert_eq!(hdr.frame.msg_type, MSG_TYPE_METHOD_RETURN);
+        assert_eq!(hdr.reply_serial, Some(10));
+        assert_eq!(hdr.signature.as_deref(), Some("v"));
+        let mut cur = hdr.frame.body_offset;
+        assert_eq!(
+            read_signature(&host_reg, &mut cur, hdr.frame.total_len).unwrap(),
+            "b"
+        );
+        assert_eq!(
+            read_u32(&host_reg, &mut cur, hdr.frame.total_len, Endianness::Little).unwrap(),
+            1
+        );
+
+        let proto = build_sni_watcher_property_get_reply(2, 11, Some(":1.5"), "ProtocolVersion")
+            .unwrap()
+            .unwrap();
+        let phdr = parse_message_header(&proto).unwrap();
+        let mut pcur = phdr.frame.body_offset;
+        assert_eq!(
+            read_signature(&proto, &mut pcur, phdr.frame.total_len).unwrap(),
+            "i"
+        );
+        assert_eq!(
+            read_u32(&proto, &mut pcur, phdr.frame.total_len, Endianness::Little).unwrap() as i32,
+            0
+        );
+
+        let items = build_sni_watcher_property_get_reply(
+            3,
+            12,
+            Some(":1.5"),
+            "RegisteredStatusNotifierItems",
+        )
+        .unwrap()
+        .unwrap();
+        let ihdr = parse_message_header(&items).unwrap();
+        let mut icur = ihdr.frame.body_offset;
+        assert_eq!(
+            read_signature(&items, &mut icur, ihdr.frame.total_len).unwrap(),
+            "as"
+        );
+        assert_eq!(
+            read_u32(&items, &mut icur, ihdr.frame.total_len, Endianness::Little).unwrap(),
+            0
+        );
+
+        assert!(
+            build_sni_watcher_property_get_reply(4, 13, Some(":1.5"), "NoSuchProp")
+                .unwrap()
+                .is_none()
+        );
+
+        let get_all = build_sni_watcher_get_all_reply(5, 14, Some(":1.5")).unwrap();
+        let ghdr = parse_message_header(&get_all).unwrap();
+        assert_eq!(ghdr.signature.as_deref(), Some("a{sv}"));
+        assert_eq!(ghdr.reply_serial, Some(14));
+
+        let introspect = build_sni_watcher_introspect_reply(6, 15, Some(":1.5")).unwrap();
+        let xhdr = parse_message_header(&introspect).unwrap();
+        assert_eq!(xhdr.signature.as_deref(), Some("s"));
+        let xml = parse_single_string_body(&introspect, &xhdr).unwrap();
+        assert!(xml.contains("org.kde.StatusNotifierWatcher"));
+        assert!(xml.contains("org.freedesktop.StatusNotifierWatcher"));
+
+        let empty = build_empty_method_return(7, 16, Some(":1.5"), None).unwrap();
+        let ehdr = parse_message_header(&empty).unwrap();
+        assert_eq!(ehdr.frame.msg_type, MSG_TYPE_METHOD_RETURN);
+        assert_eq!(ehdr.frame.body_len, 0);
+        assert_eq!(ehdr.reply_serial, Some(16));
+    }
+
+    #[test]
+    fn sni_host_to_bunker_and_signal_filters() {
+        for iface in [
+            IFACE_KDE_SNI_ITEM,
+            IFACE_FDO_SNI_ITEM,
+            IFACE_DBUSMENU,
+            IFACE_DBUS_INTROSPECTABLE,
+        ] {
+            let msg = build_method_call(TestMethodCall {
+                endian: Endianness::Little,
+                serial: 1,
+                path: Some(SNI_ITEM_PATH),
+                interface: Some(iface),
+                member: Some("Activate"),
+                destination: Some("org.kde.StatusNotifierItem-1-1"),
+                sender: Some(":1.2"),
+                signature: None,
+                body: &[],
+            });
+            let hdr = parse_message_header(&msg).unwrap();
+            assert_eq!(
+                classify_sni_host_to_bunker_call(&msg, &hdr),
+                SniHostToBunkerDecision::Allow,
+                "iface={iface}"
+            );
+        }
+
+        // Properties.Get on allowed SNI interface -> Allow; on Application -> DenyAccess.
+        let mut ok_prop_body = Vec::new();
+        write_string_u32_le(&mut ok_prop_body, IFACE_KDE_SNI_ITEM);
+        write_string_u32_le(&mut ok_prop_body, "IconPixmap");
+        let ok_prop = build_method_call(TestMethodCall {
+            endian: Endianness::Little,
+            serial: 2,
+            path: Some(SNI_ITEM_PATH),
+            interface: Some(IFACE_DBUS_PROPERTIES),
+            member: Some("Get"),
+            destination: Some(":1.3"),
+            sender: Some(":1.2"),
+            signature: Some("ss"),
+            body: &ok_prop_body,
+        });
+        assert_eq!(
+            classify_sni_host_to_bunker_call(&ok_prop, &parse_message_header(&ok_prop).unwrap()),
+            SniHostToBunkerDecision::Allow
+        );
+
+        let mut bad_prop_body = Vec::new();
+        write_string_u32_le(&mut bad_prop_body, "org.freedesktop.Application");
+        write_string_u32_le(&mut bad_prop_body, "Busy");
+        let bad_prop = build_method_call(TestMethodCall {
+            endian: Endianness::Little,
+            serial: 3,
+            path: Some(SNI_ITEM_PATH),
+            interface: Some(IFACE_DBUS_PROPERTIES),
+            member: Some("Get"),
+            destination: Some(":1.3"),
+            sender: Some(":1.2"),
+            signature: Some("ss"),
+            body: &bad_prop_body,
+        });
+        assert_eq!(
+            classify_sni_host_to_bunker_call(&bad_prop, &parse_message_header(&bad_prop).unwrap()),
+            SniHostToBunkerDecision::DenyAccess
+        );
+
+        // Properties.GetAll("") -> DenyAccess (fail-closed)
+        let mut empty_get_all_body = Vec::new();
+        write_string_u32_le(&mut empty_get_all_body, "");
+        let empty_get_all = build_method_call(TestMethodCall {
+            endian: Endianness::Little,
+            serial: 31,
+            path: Some(SNI_ITEM_PATH),
+            interface: Some(IFACE_DBUS_PROPERTIES),
+            member: Some("GetAll"),
+            destination: Some(":1.3"),
+            sender: Some(":1.2"),
+            signature: Some("s"),
+            body: &empty_get_all_body,
+        });
+        assert_eq!(
+            classify_sni_host_to_bunker_call(
+                &empty_get_all,
+                &parse_message_header(&empty_get_all).unwrap()
+            ),
+            SniHostToBunkerDecision::DenyAccess
+        );
+
+        // Properties.GetAll on allowed SNI interface -> Allow
+        let mut ok_get_all_body = Vec::new();
+        write_string_u32_le(&mut ok_get_all_body, IFACE_DBUSMENU);
+        let ok_get_all = build_method_call(TestMethodCall {
+            endian: Endianness::Little,
+            serial: 32,
+            path: Some(SNI_ITEM_PATH),
+            interface: Some(IFACE_DBUS_PROPERTIES),
+            member: Some("GetAll"),
+            destination: Some(":1.3"),
+            sender: Some(":1.2"),
+            signature: Some("s"),
+            body: &ok_get_all_body,
+        });
+        assert_eq!(
+            classify_sni_host_to_bunker_call(
+                &ok_get_all,
+                &parse_message_header(&ok_get_all).unwrap()
+            ),
+            SniHostToBunkerDecision::Allow
+        );
+
+        // Unknown Properties method -> DenyAccess
+        let unknown_prop = build_method_call(TestMethodCall {
+            endian: Endianness::Little,
+            serial: 33,
+            path: Some(SNI_ITEM_PATH),
+            interface: Some(IFACE_DBUS_PROPERTIES),
+            member: Some("ResetAll"),
+            destination: Some(":1.3"),
+            sender: Some(":1.2"),
+            signature: Some("s"),
+            body: &ok_get_all_body,
+        });
+        assert_eq!(
+            classify_sni_host_to_bunker_call(
+                &unknown_prop,
+                &parse_message_header(&unknown_prop).unwrap()
+            ),
+            SniHostToBunkerDecision::DenyAccess
+        );
+
+        // Properties.Get with wrong signature -> DenyAccess
+        let bad_sig_prop = build_method_call(TestMethodCall {
+            endian: Endianness::Little,
+            serial: 34,
+            path: Some(SNI_ITEM_PATH),
+            interface: Some(IFACE_DBUS_PROPERTIES),
+            member: Some("Get"),
+            destination: Some(":1.3"),
+            sender: Some(":1.2"),
+            signature: Some("s"),
+            body: &ok_get_all_body,
+        });
+        assert_eq!(
+            classify_sni_host_to_bunker_call(
+                &bad_sig_prop,
+                &parse_message_header(&bad_sig_prop).unwrap()
+            ),
+            SniHostToBunkerDecision::DenyAccess
+        );
+
+        // Peer.Ping -> ReplyPing
+        let ping = build_method_call(TestMethodCall {
+            endian: Endianness::Little,
+            serial: 4,
+            path: Some(SNI_ITEM_PATH),
+            interface: Some(IFACE_DBUS_PEER),
+            member: Some("Ping"),
+            destination: Some(":1.3"),
+            sender: Some(":1.2"),
+            signature: None,
+            body: &[],
+        });
+        assert_eq!(
+            classify_sni_host_to_bunker_call(&ping, &parse_message_header(&ping).unwrap()),
+            SniHostToBunkerDecision::ReplyPing
+        );
+
+        // Blocked interfaces: Application, portal, systemd1
+        for bad_iface in [
+            "org.freedesktop.Application",
+            "org.freedesktop.portal.OpenURI",
+            "org.freedesktop.systemd1.Manager",
+        ] {
+            let msg = build_method_call(TestMethodCall {
+                endian: Endianness::Little,
+                serial: 5,
+                path: Some("/"),
+                interface: Some(bad_iface),
+                member: Some("Open"),
+                destination: Some(":1.3"),
+                sender: Some(":1.2"),
+                signature: None,
+                body: &[],
+            });
+            assert_eq!(
+                classify_sni_host_to_bunker_call(&msg, &parse_message_header(&msg).unwrap()),
+                SniHostToBunkerDecision::DenyAccess,
+                "bad_iface={bad_iface}"
+            );
+        }
+
+        // unix_fds > 0 -> DenyAccess even on allowed interface
+        let mut fd_fields = Vec::new();
+        write_header_string_le(&mut fd_fields, HEADER_FIELD_PATH, "o", SNI_ITEM_PATH);
+        write_header_string_le(
+            &mut fd_fields,
+            HEADER_FIELD_INTERFACE,
+            "s",
+            IFACE_KDE_SNI_ITEM,
+        );
+        write_header_string_le(&mut fd_fields, HEADER_FIELD_MEMBER, "s", "Activate");
+        write_header_u32_le(&mut fd_fields, HEADER_FIELD_UNIX_FDS, 1);
+        let fd_call = assemble_le_message(MSG_TYPE_METHOD_CALL, 0, 6, &fd_fields, &[]).unwrap();
+        assert_eq!(
+            classify_sni_host_to_bunker_call(&fd_call, &parse_message_header(&fd_call).unwrap()),
+            SniHostToBunkerDecision::DenyAccess
+        );
+
+        // Signals: SNI, dbusmenu, PropertiesChanged(SNI) allowed; PropertiesChanged(App) & unix_fds > 0 denied.
+        let mut sni_sig_fields = Vec::new();
+        write_header_string_le(&mut sni_sig_fields, HEADER_FIELD_PATH, "o", SNI_ITEM_PATH);
+        write_header_string_le(
+            &mut sni_sig_fields,
+            HEADER_FIELD_INTERFACE,
+            "s",
+            IFACE_KDE_SNI_ITEM,
+        );
+        write_header_string_le(&mut sni_sig_fields, HEADER_FIELD_MEMBER, "s", "NewIcon");
+        let sni_sig = assemble_le_message(MSG_TYPE_SIGNAL, 0, 7, &sni_sig_fields, &[]).unwrap();
+        assert!(is_allowed_sni_bunker_to_host_signal(
+            &sni_sig,
+            &parse_message_header(&sni_sig).unwrap()
+        ));
+
+        let mut pc_ok_body = Vec::new();
+        write_string_u32_le(&mut pc_ok_body, IFACE_DBUSMENU);
+        pad_to_4(&mut pc_ok_body);
+        pc_ok_body.extend_from_slice(&0u32.to_le_bytes()); // a{sv}
+        pc_ok_body.extend_from_slice(&0u32.to_le_bytes()); // as
+        let mut pc_fields = Vec::new();
+        write_header_string_le(&mut pc_fields, HEADER_FIELD_PATH, "o", "/MenuBar");
+        write_header_string_le(
+            &mut pc_fields,
+            HEADER_FIELD_INTERFACE,
+            "s",
+            IFACE_DBUS_PROPERTIES,
+        );
+        write_header_string_le(
+            &mut pc_fields,
+            HEADER_FIELD_MEMBER,
+            "s",
+            "PropertiesChanged",
+        );
+        write_header_signature_le(&mut pc_fields, HEADER_FIELD_SIGNATURE, "sa{sv}as");
+        let pc_ok = assemble_le_message(MSG_TYPE_SIGNAL, 0, 8, &pc_fields, &pc_ok_body).unwrap();
+        assert!(is_allowed_sni_bunker_to_host_signal(
+            &pc_ok,
+            &parse_message_header(&pc_ok).unwrap()
+        ));
+
+        let mut pc_bad_body = Vec::new();
+        write_string_u32_le(&mut pc_bad_body, "org.freedesktop.Application");
+        pad_to_4(&mut pc_bad_body);
+        pc_bad_body.extend_from_slice(&0u32.to_le_bytes());
+        pc_bad_body.extend_from_slice(&0u32.to_le_bytes());
+        let pc_bad = assemble_le_message(MSG_TYPE_SIGNAL, 0, 9, &pc_fields, &pc_bad_body).unwrap();
+        assert!(!is_allowed_sni_bunker_to_host_signal(
+            &pc_bad,
+            &parse_message_header(&pc_bad).unwrap()
+        ));
+
+        let mut sig_fd_fields = sni_sig_fields.clone();
+        write_header_u32_le(&mut sig_fd_fields, HEADER_FIELD_UNIX_FDS, 1);
+        let sig_fd = assemble_le_message(MSG_TYPE_SIGNAL, 0, 10, &sig_fd_fields, &[]).unwrap();
+        assert!(!is_allowed_sni_bunker_to_host_signal(
+            &sig_fd,
+            &parse_message_header(&sig_fd).unwrap()
+        ));
     }
 }

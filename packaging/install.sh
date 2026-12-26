@@ -387,7 +387,7 @@ if [[ -n "$BUNKER_UI_BIN" ]]; then
   cat <<EOF > "$PREFIX/share/applications/bunkerdesk.desktop"
 [Desktop Entry]
 Name=BunkerDesk
-Comment=Zero-Trust Topological VPN & Air-Gap Isolation
+Comment=Per-application network namespace and WireGuard orchestrator
 Exec=$PREFIX/bin/bunker-ui
 Icon=bunkerdesk
 Terminal=false
@@ -402,7 +402,7 @@ EOF
     cat <<EOF > /etc/xdg/autostart/bunkerdesk-ui.desktop
 [Desktop Entry]
 Name=BunkerDesk
-Comment=Zero-Trust Topological VPN & Air-Gap Isolation
+Comment=Per-application network namespace and WireGuard orchestrator
 Exec=$PREFIX/bin/bunker-ui --tray
 Icon=bunkerdesk
 Terminal=false

@@ -1,5 +1,5 @@
 {
-  description = "BunkerDesk — Zero-Trust Topological VPN & Air-Gap Isolation Suite (Open Core)";
+  description = "BunkerDesk — Per-application network namespace (CLONE_NEWNET) and WireGuard orchestrator (Open Core)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

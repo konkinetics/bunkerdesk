@@ -9,7 +9,7 @@ This document serves as the architectural registry of direct dependencies across
 BunkerDesk adheres to Lean IT principles: deterministic builds, small attack surfaces, and minimal dependency churn. We deliberately avoid premature or unnecessary major-version bumps.
 
 ### 1.1 Strict License Purity
-- **Project License:** BunkerDesk Open Core components (`bunkerd`, `bunker-ipc`, `bunker-store`, and the `bunker` CLI) are governed by the **MIT License** (`LICENSE`, `license = "MIT"` in `Cargo.toml`), while Proprietary Pro components (`bunker-ui` and the Pro `bunker` CLI modules `bunker top` and `bunker license`) are governed by `EULA.md` (`v2.4`).
+- **Project License:** BunkerDesk Open Core components (`bunkerd`, `bunker-ipc`, `bunker-store`, and the `bunker` CLI) are governed by the **MIT License** (`LICENSE`, `license = "MIT"` in `Cargo.toml`), while Proprietary Pro components (`bunker-ui` and the Pro `bunker` CLI modules `bunker top` and `bunker license`) are governed by `EULA.md` (`v2.5`).
 - **Permissive Dependencies Only:** **GPL, AGPL, and LGPL** crates are prohibited from being linked into BunkerDesk binaries.
 - **Approved Licenses:** Direct and transitive Rust dependencies must be dual- or single-licensed under **MIT**, **Apache-2.0**, **BSD** (3-Clause/2-Clause), or **Unlicense**.
 - **Compliance Enforcement:** Validated prior to every release via `cargo tree --format "{p} [{l}]"` and `cargo deny check licenses`.
@@ -93,7 +93,7 @@ BunkerDesk adheres to Lean IT principles: deterministic builds, small attack sur
 | :--- | :--- | :--- | :--- | :--- |
 | `bunker-ipc` | path (`../bunker-ipc`) | `MIT` | IPC client messages, UI control commands, and `.conf` <-> `.env` converter. | Internal crate. |
 | `bunker-store` | path (`../bunker-store`) | `MIT` | ChaCha20-encrypted persistent session store and `0600`/`0700` permission auditing. | Internal crate. |
-| `libc` | `0.2` | `MIT OR Apache-2.0` | Privilege-dropped execution: `setns`, `unshare`, `mount`, `initgroups`, `setresuid/gid`, `prctl`. | Pinned (`0.2.x` stable line). |
+| `libc` | `0.2` | `MIT OR Apache-2.0` | Privilege-dropped execution (`setns`, `unshare`, `mount`, `initgroups`, `setresuid/gid`, `prctl`) and `flock` / `SCM_RIGHTS` socket guards in the Wayland `StatusNotifierItem` D-Bus bridge. | Pinned (`0.2.x` stable line). |
 | `serde_json` | `1.0.154` | `MIT OR Apache-2.0` | Structured JSON output (`--json`) for `bunker ps`, `bunker events`, and `bunker storage`. | Pinned (`1.0.x` LTS). |
 | `anyhow` | workspace (`1.0`) | `MIT OR Apache-2.0` | CLI argument validation and gateway error reporting. | Pinned (`1.0.x` stable). |
 

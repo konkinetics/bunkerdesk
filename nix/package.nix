@@ -6,7 +6,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "bunkerdesk";
-  version = "1.2.0";
+  version = "1.2.1";
 
   src = lib.cleanSourceWith {
     src = ../.;
@@ -58,7 +58,7 @@ rustPlatform.buildRustPackage {
   '';
 
   meta = with lib; {
-    description = "Zero-Trust Topological VPN & Air-Gap Isolation Suite (Open Core)";
+    description = "Per-application network namespace and WireGuard orchestrator (Open Core)";
     license = licenses.mit;
     platforms = platforms.linux;
     mainProgram = "bunker";
