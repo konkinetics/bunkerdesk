@@ -1,6 +1,6 @@
 # BunkerDesk Engineering Roadmap (`TODO`)
 
-## Completed Releases (`v1.1.0` -> `v1.2.1`)
+## Completed Releases (`v1.1.0` -> `v1.2.2`)
 
 - [x] **`v1.1.0` - `v1.1.2`: Core Daemon, Execution Wrapper & Pro Desktop Baseline:**
   - **Core Daemon & IPC (`bunkerd`, `bunker-ipc`):** Least-privilege `netns` orchestration (`WireGuard` IPv4-only + offline `Air-Gap` `lo`-only), in-bunker `127.0.0.53:53` DNS forwarder, 3-tier tunnel resilience (L1 topological fail-closed state, L2 `6x3s` stabilization & backoff self-healing, L3 `reconnect` + volatile RAM registry), and `/proc` namespace-inode process control.
@@ -11,7 +11,7 @@
   - `Portable Keyfile` (`.vault.key`, `0600`) enabled by default for new `sessions.json` stores across all distributions (including hosts without `/etc/machine-id`), with `Machine-Bound` retained as an explicit option.
   - 128-entry RAM-only tunnel lifecycle ring buffer (`bunker events [<netns>] [--limit N] [--json]`), `bunker rm <name> [--purge-data] [-f|--force]` profile removal, two-stage graceful process termination (`SIGTERM` -> 3 s -> `SIGKILL`), and **`[PQ-PSK]`** / **`[System]`** status indicators.
   - Private read-only `/run` runtime tree inside `bunker exec` mount namespaces (protecting DNS isolation across host resolver restarts) and `bunker doctor` `[6/6]` `RuntimeDirectoryPreserve=yes` checks for `nscd.service`.
-- [x] **`v1.2.1`: Wayland Tray Bridge, Desktop UX Polish & Package Metadata Hygiene:**
+- [x] **`v1.2.1` - `v1.2.2`: Wayland Tray Bridge, Desktop UX Polish & Package Metadata Hygiene:**
   - Pure-Rust Wayland D-Bus `StatusNotifierItem` (`SNI`) system tray bridge in `bunker exec` (`WAYLAND_DISPLAY` auto-detection, `BUNKERDESK_SNI_BRIDGE` override, `SCM_RIGHTS` FD rejection, zero new crate dependencies).
   - `bunker-ui` UX refinements: `[PQ-PSK]` badges and `256-bit` metadata tooltip lines for both active and saved WireGuard profiles, 3-tier non-blocking WireGuard duplicate detection in `+ New Bunker`, active-bunker `DEL` confirmation (`Tear Down & Delete` vs. `Delete Profile Only`), and selectable process `PID` labels.
   - Maintainer-standard package descriptions across `.deb`, `.rpm`, `PKGBUILD`, `.xbps`, Nix expressions, and `man` pages, plus `EULA.md` `v2.5` and `https://konkinetics.com` commercial alignment (`v1.x` perpetual pricing published; commercial key sales scheduled for `v1.3.0`).

@@ -4,6 +4,11 @@ All notable changes to **BunkerDesk** are documented in this file ([Keep a Chang
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-12-27
+
+### Fixed
+- **Qt 6 Wayland System Tray Registration (`bunker`):** Fixed `RegisterStatusNotifierItem` ownership verification in `sni_dbus_bridge.rs` for applications that open a secondary D-Bus connection from the same process (such as Telegram Desktop and other Qt 6 apps on Wayland). When the caller unique name differs from the item owner on the per-bunker session bus, the bridge verifies via `org.freedesktop.DBus.GetConnectionUnixProcessID` that both connections share the same non-zero Linux PID before exporting the tray item, while still rejecting cross-PID registrations with `AccessDenied`.
+
 ## [1.2.1] - 2026-12-26
 
 ### Added

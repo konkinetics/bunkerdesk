@@ -1,6 +1,6 @@
 # BunkerDesk User Guide
 
-**Version:** `v1.2.1`  
+**Version:** `v1.2.2`  
 **Audience:** Linux desktop users, security engineers, and system administrators
 
 BunkerDesk confines desktop applications, CLI workloads, and background system services inside dedicated Linux kernel network namespaces (`CLONE_NEWNET`) backed by IPv4-only WireGuard tunnels or offline loopback-only (`lo`) namespaces. Because network boundaries are enforced by kernel routing topology rather than host firewall scripts, a stalled or disconnected VPN tunnel leaves processes inside that namespace with **no route to physical host network interfaces**.
@@ -74,7 +74,7 @@ BunkerDesk separates privileged network orchestration from unprivileged applicat
 
 | Enforced by Kernel Topology & Default Wrapper | Depends on User Flags or Future Roadmap Layers |
 | :--- | :--- |
-| **L3/L4 host IP & IPv6 isolation:** Processes inside a bunker cannot access physical host NICs (`eth0`, `wlan0`) or IPv6 routes. | **Filesystem & display visibility (`v1.2.1`):** Processes run under your Linux UID and can read `$HOME` files (and X11 windows when running under X11). Kernel **Landlock LSM** single-folder filesystem jailing is planned for `v1.3.0`. |
+| **L3/L4 host IP & IPv6 isolation:** Processes inside a bunker cannot access physical host NICs (`eth0`, `wlan0`) or IPv6 routes. | **Filesystem & display visibility (`v1.2.2`):** Processes run under your Linux UID and can read `$HOME` files (and X11 windows when running under X11). Kernel **Landlock LSM** single-folder filesystem jailing is planned for `v1.3.0`. |
 | **Fail-closed tunnel drops:** If a WireGuard peer stalls, packets inside the bunker fail closed (`ENETUNREACH`) rather than falling back to clearnet. | **`--host-profile`:** Intentionally shares your normal `$HOME` application data (suitable for messengers, torrent clients, mail clients, and desktop wallets; avoid for compartmentalized web browsing). |
 | **DNS & host resolver socket isolation:** Queries to `/etc/resolv.conf` or `127.0.0.53:53` stay inside the WireGuard tunnel, and private read-only `/run` masking blocks host `nscd`, `systemd-resolved`, and `avahi-daemon` sockets even across host service restarts. | **`--share-dbus`:** Intentionally exposes your host D-Bus session bus inside the bunker (can allow D-Bus-activated desktop apps to spawn on the host network if misused). |
 | **Secrets hidden from `/proc/<pid>/cmdline`:** Variables passed via `-e` or `--env-file` are loaded from a consumed ephemeral `0600` file rather than command-line flags. | **Host daemon clients (`docker`, `podman`, `virsh`):** Connecting over a Unix socket to a host daemon causes that daemon to launch containers or VMs in the **host** network. `bunker exec` prints an automatic warning when these clients are invoked. |
@@ -85,7 +85,7 @@ BunkerDesk separates privileged network orchestration from unprivileged applicat
 
 ### Prerequisites
 
-* BunkerDesk `v1.2.1` is installed and your current login session belongs to the `bunkerdesk` group (see [`docs/INSTALL.md`](INSTALL.md)).
+* BunkerDesk `v1.2.2` is installed and your current login session belongs to the `bunkerdesk` group (see [`docs/INSTALL.md`](INSTALL.md)).
 
 ### Procedure
 
@@ -359,7 +359,7 @@ Run `ss -tulnp` on the host: port `18081` is absent. Run `bunker exec -n vpn-rel
 
 ### Recipe 4: Confining Local AI Models and CLI Coding Agents
 
-**Goal:** Run local LLM inference with no external network route in an offline Air-Gap (`lo`-only) namespace, or run an online CLI coding agent inside a dedicated WireGuard bunker with hidden API credentials in `v1.2.1`.
+**Goal:** Run local LLM inference with no external network route in an offline Air-Gap (`lo`-only) namespace, or run an online CLI coding agent inside a dedicated WireGuard bunker with hidden API credentials in `v1.2.2`.
 
 #### Prerequisites
 
@@ -382,7 +382,7 @@ Run `ss -tulnp` on the host: port `18081` is absent. Run `bunker exec -n vpn-rel
    bunker exec --netns ai-offline --no-dbus --minimal-env -- ollama run llama3
    ```
 
-##### Option B: Online CLI Coding Agent in a Dedicated WireGuard Bunker (`v1.2.1`)
+##### Option B: Online CLI Coding Agent in a Dedicated WireGuard Bunker (`v1.2.2`)
 
 1. **Store API credentials in a `0600` file** outside shell history and `ps` arguments:
    ```bash
@@ -396,7 +396,7 @@ Run `ss -tulnp` on the host: port `18081` is absent. Run `bunker exec -n vpn-rel
      -- bash
    ```
 
-> **Note on Filesystem Access (`v1.2.1` vs. `v1.3.0`):** In `v1.2.1`, processes inside `ai-offline` and `ai-work` have isolated network stacks but still run with your user's normal `$HOME` filesystem visibility. Kernel **Landlock LSM** single-folder filesystem jailing (`bunker exec --jail <dir>`) and dynamic DNS/`nftables` domain allow-lists are scheduled for `v1.3.0` (see [Section 9](#9-upcoming-roadmap-workflows-v130-to-v200)).
+> **Note on Filesystem Access (`v1.2.2` vs. `v1.3.0`):** In `v1.2.2`, processes inside `ai-offline` and `ai-work` have isolated network stacks but still run with your user's normal `$HOME` filesystem visibility. Kernel **Landlock LSM** single-folder filesystem jailing (`bunker exec --jail <dir>`) and dynamic DNS/`nftables` domain allow-lists are scheduled for `v1.3.0` (see [Section 9](#9-upcoming-roadmap-workflows-v130-to-v200)).
 
 #### Verification
 
@@ -611,7 +611,7 @@ BunkerDesk Pro (`bunker-ui`, `bunker top`, and `bunker license`) uses a Sublime-
 
 ## 9. Upcoming Roadmap Workflows (`v1.3.0` to `v2.0.0`)
 
-The capabilities below are planned for upcoming releases and are **not active in `v1.2.1`**:
+The capabilities below are planned for upcoming releases and are **not active in `v1.2.2`**:
 
 1. **`v1.3.0` (Guarded Sandbox for AI Agents & Local Development):**
    * Linux kernel **Landlock LSM** single-folder filesystem jail built into `bunker exec` (`--jail <dir>`, zero containers, zero root runtime): exposes only the selected project directory for writes while hiding `~/.ssh`, `~/.gnupg`, browser profiles, crypto wallets, and personal documents from AI coding agents.

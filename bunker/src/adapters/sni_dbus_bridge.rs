@@ -1031,6 +1031,36 @@ fn handle_bunker_method_call(state: &Arc<BridgeState>, frame: Vec<u8>, header: D
     }
 }
 
+fn query_bunker_connection_pid(state: &BridgeState, bus_name: &str) -> Option<u32> {
+    let reply = state
+        .call_bunker_internal(
+            DBUS_SERVICE_NAME,
+            DBUS_OBJECT_PATH,
+            DBUS_SERVICE_NAME,
+            "GetConnectionUnixProcessID",
+            Some("s"),
+            &encode_single_string_body_le(bus_name),
+        )
+        .ok()?;
+    if reply.msg_type != MSG_TYPE_METHOD_RETURN {
+        return None;
+    }
+    parse_single_u32_body(&reply.frame, &reply.header).filter(|pid| *pid > 0)
+}
+
+fn caller_owns_or_shares_pid(state: &BridgeState, sender: &str, actual_owner: &str) -> bool {
+    if actual_owner == sender {
+        return true;
+    }
+    match (
+        query_bunker_connection_pid(state, sender),
+        query_bunker_connection_pid(state, actual_owner),
+    ) {
+        (Some(sender_pid), Some(owner_pid)) => sender_pid == owner_pid,
+        _ => false,
+    }
+}
+
 fn handle_register_item(state: &Arc<BridgeState>, frame: &[u8], header: &DbusMessageHeader) {
     let reply_serial = header.frame.serial;
     let Some(sender) = header.sender.as_deref() else {
@@ -1105,7 +1135,7 @@ fn handle_register_item(state: &Arc<BridgeState>, frame: &[u8], header: &DbusMes
         );
         return;
     };
-    if actual_owner != sender {
+    if !caller_owns_or_shares_pid(state, sender, &actual_owner) {
         send_error_to_bunker(
             state,
             reply_serial,
@@ -1862,6 +1892,330 @@ mod tests {
         run_sni_dbus_bridge(&cfg).unwrap();
         bunker_thread.join().unwrap();
         host_thread.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn build_u32_method_return(serial: u32, reply_serial: u32, value: u32) -> Vec<u8> {
+        let body = value.to_le_bytes();
+        let mut fbuf = Vec::new();
+        fbuf.extend_from_slice(&[5u8, 1, b'u', 0]);
+        fbuf.extend_from_slice(&reply_serial.to_le_bytes());
+        fbuf.extend_from_slice(&[8u8, 1, b'g', 0, 1, b'u', 0]);
+        let fpad = (8 - (fbuf.len() % 8)) % 8;
+        let mut out = Vec::new();
+        out.extend_from_slice(&[b'l', MSG_TYPE_METHOD_RETURN, 0, 1]);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&serial.to_le_bytes());
+        out.extend_from_slice(&(fbuf.len() as u32).to_le_bytes());
+        out.extend_from_slice(&fbuf);
+        out.resize(out.len() + fpad, 0);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn build_string_method_return(serial: u32, reply_serial: u32, value: &str) -> Vec<u8> {
+        let body = encode_single_string_body_le(value);
+        let mut fbuf = Vec::new();
+        fbuf.extend_from_slice(&[5u8, 1, b'u', 0]);
+        fbuf.extend_from_slice(&reply_serial.to_le_bytes());
+        fbuf.extend_from_slice(&[8u8, 1, b'g', 0, 1, b's', 0]);
+        let fpad = (8 - (fbuf.len() % 8)) % 8;
+        let mut out = Vec::new();
+        out.extend_from_slice(&[b'l', MSG_TYPE_METHOD_RETURN, 0, 1]);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&serial.to_le_bytes());
+        out.extend_from_slice(&(fbuf.len() as u32).to_le_bytes());
+        out.extend_from_slice(&fbuf);
+        out.resize(out.len() + fpad, 0);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn build_register_item_call_with_sender(serial: u32, sender: &str, service: &str) -> Vec<u8> {
+        let reg_body = encode_single_string_body_le(service);
+        let mut fbuf = Vec::new();
+        let push_hdr_str = |b: &mut Vec<u8>, code: u8, sig: u8, s: &str| {
+            while !b.len().is_multiple_of(8) {
+                b.push(0);
+            }
+            b.push(code);
+            b.push(1);
+            b.push(sig);
+            b.push(0);
+            b.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+            b.push(0);
+        };
+        push_hdr_str(&mut fbuf, 1, b'o', SNI_WATCHER_PATH);
+        push_hdr_str(&mut fbuf, 2, b's', IFACE_KDE_SNI_WATCHER);
+        push_hdr_str(&mut fbuf, 3, b's', "RegisterStatusNotifierItem");
+        push_hdr_str(&mut fbuf, 7, b's', sender);
+        while !fbuf.len().is_multiple_of(8) {
+            fbuf.push(0);
+        }
+        fbuf.extend_from_slice(&[8, 1, b'g', 0, 1, b's', 0]);
+        let fpad = (8 - (fbuf.len() % 8)) % 8;
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&[b'l', MSG_TYPE_METHOD_CALL, 0, 1]);
+        raw.extend_from_slice(&(reg_body.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&serial.to_le_bytes());
+        raw.extend_from_slice(&(fbuf.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&fbuf);
+        raw.resize(raw.len() + fpad, 0);
+        raw.extend_from_slice(&reg_body);
+        raw
+    }
+
+    fn perform_mock_bunker_startup(fd: RawFd, reader: &mut FrameReader) {
+        let f = reader.read_frame(fd).unwrap().unwrap();
+        let h = parse_message_header(&f).unwrap();
+        assert_eq!(h.member.as_deref(), Some("Hello"));
+        send_all_no_fds(
+            fd,
+            &build_empty_method_return(1, h.frame.serial, None, None).unwrap(),
+        )
+        .unwrap();
+
+        for idx in 0..2u32 {
+            let f = reader.read_frame(fd).unwrap().unwrap();
+            let h = parse_message_header(&f).unwrap();
+            assert_eq!(h.member.as_deref(), Some("RequestName"));
+            send_all_no_fds(
+                fd,
+                &build_u32_method_return(
+                    10 + idx,
+                    h.frame.serial,
+                    DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER,
+                ),
+            )
+            .unwrap();
+        }
+
+        for (idx, expected_rule) in SNI_MATCH_RULES.iter().enumerate() {
+            let f = reader.read_frame(fd).unwrap().unwrap();
+            let h = parse_message_header(&f).unwrap();
+            assert_eq!(h.member.as_deref(), Some("AddMatch"));
+            assert_eq!(
+                parse_single_string_body(&f, &h).as_deref(),
+                Some(*expected_rule)
+            );
+            send_all_no_fds(
+                fd,
+                &build_empty_method_return(12 + idx as u32, h.frame.serial, None, None).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn same_pid_secondary_connection_registration_succeeds() {
+        let dir = unique_tmp_dir("same-pid");
+        let bunker_sock = dir.join("bunker.sock");
+        let host_sock = dir.join("host.sock");
+
+        let bunker_listener = UnixListener::bind(&bunker_sock).unwrap();
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let host_thread = thread::spawn(move || {
+            let (conn, _) = host_listener.accept().unwrap();
+            sasl_server_accept_external_no_fd(&conn);
+            let mut reader = FrameReader::new();
+            let fd = conn.as_raw_fd();
+
+            let f1 = reader.read_frame(fd).unwrap().unwrap();
+            let h1 = parse_message_header(&f1).unwrap();
+            assert_eq!(h1.member.as_deref(), Some("Hello"));
+            send_all_no_fds(
+                fd,
+                &build_empty_method_return(1, h1.frame.serial, None, None).unwrap(),
+            )
+            .unwrap();
+
+            let f2 = reader.read_frame(fd).unwrap().unwrap();
+            let h2 = parse_message_header(&f2).unwrap();
+            assert_eq!(h2.member.as_deref(), Some("RequestName"));
+            send_all_no_fds(
+                fd,
+                &build_empty_method_return(2, h2.frame.serial, None, None).unwrap(),
+            )
+            .unwrap();
+
+            let f3 = reader.read_frame(fd).unwrap().unwrap();
+            let h3 = parse_message_header(&f3).unwrap();
+            assert_eq!(h3.member.as_deref(), Some("RegisterStatusNotifierItem"));
+            let exported = parse_single_string_body(&f3, &h3).unwrap();
+            assert!(exported.starts_with("org.kde.StatusNotifierItem-"));
+            send_all_no_fds(
+                fd,
+                &build_empty_method_return(3, h3.frame.serial, None, None).unwrap(),
+            )
+            .unwrap();
+
+            done_tx.send(exported).unwrap();
+            let _ = reader.read_frame(fd);
+        });
+
+        let bunker_thread = thread::spawn(move || {
+            let (conn, _) = bunker_listener.accept().unwrap();
+            sasl_server_accept_external_no_fd(&conn);
+            let mut reader = FrameReader::new();
+            let fd = conn.as_raw_fd();
+
+            perform_mock_bunker_startup(fd, &mut reader);
+
+            // Sender ":1.24" registers secondary connection ":1.29" owned by the same PID.
+            let reg = build_register_item_call_with_sender(20, ":1.24", ":1.29");
+            send_all_no_fds(fd, &reg).unwrap();
+
+            // 1. GetNameOwner(":1.29") -> ":1.29"
+            let gno = reader.read_frame(fd).unwrap().unwrap();
+            let gno_h = parse_message_header(&gno).unwrap();
+            assert_eq!(gno_h.member.as_deref(), Some("GetNameOwner"));
+            assert_eq!(
+                parse_single_string_body(&gno, &gno_h).as_deref(),
+                Some(":1.29")
+            );
+            send_all_no_fds(
+                fd,
+                &build_string_method_return(21, gno_h.frame.serial, ":1.29"),
+            )
+            .unwrap();
+
+            // 2. GetConnectionUnixProcessID(":1.24") -> 4242
+            let pid1 = reader.read_frame(fd).unwrap().unwrap();
+            let pid1_h = parse_message_header(&pid1).unwrap();
+            assert_eq!(pid1_h.member.as_deref(), Some("GetConnectionUnixProcessID"));
+            assert_eq!(
+                parse_single_string_body(&pid1, &pid1_h).as_deref(),
+                Some(":1.24")
+            );
+            send_all_no_fds(fd, &build_u32_method_return(22, pid1_h.frame.serial, 4242)).unwrap();
+
+            // 3. GetConnectionUnixProcessID(":1.29") -> 4242
+            let pid2 = reader.read_frame(fd).unwrap().unwrap();
+            let pid2_h = parse_message_header(&pid2).unwrap();
+            assert_eq!(pid2_h.member.as_deref(), Some("GetConnectionUnixProcessID"));
+            assert_eq!(
+                parse_single_string_body(&pid2, &pid2_h).as_deref(),
+                Some(":1.29")
+            );
+            send_all_no_fds(fd, &build_u32_method_return(23, pid2_h.frame.serial, 4242)).unwrap();
+
+            // 4. Re-check GetNameOwner(":1.29") after insert -> ":1.29"
+            let gno2 = reader.read_frame(fd).unwrap().unwrap();
+            let gno2_h = parse_message_header(&gno2).unwrap();
+            assert_eq!(gno2_h.member.as_deref(), Some("GetNameOwner"));
+            assert_eq!(
+                parse_single_string_body(&gno2, &gno2_h).as_deref(),
+                Some(":1.29")
+            );
+            send_all_no_fds(
+                fd,
+                &build_string_method_return(24, gno2_h.frame.serial, ":1.29"),
+            )
+            .unwrap();
+
+            // Expect empty METHOD_RETURN directed to sender ":1.24".
+            let reg_resp = reader.read_frame(fd).unwrap().unwrap();
+            let reg_rh = parse_message_header(&reg_resp).unwrap();
+            assert_eq!(reg_rh.frame.msg_type, MSG_TYPE_METHOD_RETURN);
+            assert_eq!(reg_rh.reply_serial, Some(20));
+            assert_eq!(reg_rh.destination.as_deref(), Some(":1.24"));
+
+            let _exported = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+
+        let cfg = SniBridgeConfig {
+            netns: "vpn".to_string(),
+            bunker_bus: bunker_sock.to_string_lossy().to_string(),
+            host_bus: host_sock.to_string_lossy().to_string(),
+            daemonize: false,
+        };
+        run_sni_dbus_bridge(&cfg).unwrap();
+        bunker_thread.join().unwrap();
+        host_thread.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn different_pid_cross_connection_registration_denied() {
+        let dir = unique_tmp_dir("diff-pid");
+        let bunker_sock = dir.join("bunker.sock");
+        let host_sock = dir.join("host.sock");
+
+        let bunker_listener = UnixListener::bind(&bunker_sock).unwrap();
+        let host_listener = UnixListener::bind(&host_sock).unwrap();
+        host_listener.set_nonblocking(true).unwrap();
+
+        let bunker_thread = thread::spawn(move || {
+            let (conn, _) = bunker_listener.accept().unwrap();
+            sasl_server_accept_external_no_fd(&conn);
+            let mut reader = FrameReader::new();
+            let fd = conn.as_raw_fd();
+
+            perform_mock_bunker_startup(fd, &mut reader);
+
+            // Sender ":1.24" tries to register ":1.29" owned by a different PID.
+            let reg = build_register_item_call_with_sender(30, ":1.24", ":1.29");
+            send_all_no_fds(fd, &reg).unwrap();
+
+            // 1. GetNameOwner(":1.29") -> ":1.29"
+            let gno = reader.read_frame(fd).unwrap().unwrap();
+            let gno_h = parse_message_header(&gno).unwrap();
+            assert_eq!(gno_h.member.as_deref(), Some("GetNameOwner"));
+            assert_eq!(
+                parse_single_string_body(&gno, &gno_h).as_deref(),
+                Some(":1.29")
+            );
+            send_all_no_fds(
+                fd,
+                &build_string_method_return(31, gno_h.frame.serial, ":1.29"),
+            )
+            .unwrap();
+
+            // 2. GetConnectionUnixProcessID(":1.24") -> 4242
+            let pid1 = reader.read_frame(fd).unwrap().unwrap();
+            let pid1_h = parse_message_header(&pid1).unwrap();
+            assert_eq!(pid1_h.member.as_deref(), Some("GetConnectionUnixProcessID"));
+            assert_eq!(
+                parse_single_string_body(&pid1, &pid1_h).as_deref(),
+                Some(":1.24")
+            );
+            send_all_no_fds(fd, &build_u32_method_return(32, pid1_h.frame.serial, 4242)).unwrap();
+
+            // 3. GetConnectionUnixProcessID(":1.29") -> 9999
+            let pid2 = reader.read_frame(fd).unwrap().unwrap();
+            let pid2_h = parse_message_header(&pid2).unwrap();
+            assert_eq!(pid2_h.member.as_deref(), Some("GetConnectionUnixProcessID"));
+            assert_eq!(
+                parse_single_string_body(&pid2, &pid2_h).as_deref(),
+                Some(":1.29")
+            );
+            send_all_no_fds(fd, &build_u32_method_return(33, pid2_h.frame.serial, 9999)).unwrap();
+
+            // Expect AccessDenied directed to sender ":1.24".
+            let reg_resp = reader.read_frame(fd).unwrap().unwrap();
+            let reg_rh = parse_message_header(&reg_resp).unwrap();
+            assert_eq!(reg_rh.frame.msg_type, MSG_TYPE_ERROR);
+            assert_eq!(reg_rh.reply_serial, Some(30));
+            assert_eq!(reg_rh.destination.as_deref(), Some(":1.24"));
+            assert_eq!(reg_rh.error_name.as_deref(), Some(DBUS_ERROR_ACCESS_DENIED));
+        });
+
+        let cfg = SniBridgeConfig {
+            netns: "vpn".to_string(),
+            bunker_bus: bunker_sock.to_string_lossy().to_string(),
+            host_bus: host_sock.to_string_lossy().to_string(),
+            daemonize: false,
+        };
+        run_sni_dbus_bridge(&cfg).unwrap();
+        bunker_thread.join().unwrap();
+
+        match host_listener.accept() {
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("expected no host_bus export, got {other:?}"),
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,19 +1,19 @@
 # BunkerDesk Product Strategy & Editions
 
-**Version:** `v1.2.1`
+**Version:** `v1.2.2`
 
 ## 1. Cross-Distribution Target Matrix
 
 BunkerDesk runs natively across declarative and FHS Linux distributions while preserving a strict privilege separation boundary across `systemd`, `runit`, and `SysVinit`:
 
-| Platform | Packaging & Init Supervisor | Status (`v1.2.1`) |
+| Platform | Packaging & Init Supervisor | Status (`v1.2.2`) |
 | :--- | :--- | :--- |
 | **NixOS (`26.05` / `26.11+`)** | Declarative `flake.nix` & `services.bunkerdesk` module (`systemd`, KDE Plasma 6 & XFCE) | **Production-tested** (`edition = "pro"` or `"open-core"`, 1-line `confinedServices`) |
 | **Ubuntu, Debian & Devuan 6** | Split `.deb` packages: `bunkerdesk` + `bunkerdesk-ui` (`systemd` on Ubuntu/Debian GNOME; `SysVinit` `/etc/init.d/bunkerd` on Devuan 6 XFCE; `Recommends: zenity`) | **Production-tested** (`amd64`) |
 | **Fedora 45 & Red Hat Enterprise Linux** | Split `.rpm` packages: `bunkerdesk` + `bunkerdesk-ui` (`systemd`, `SELinux Enforcing`, XFCE & GNOME; `Recommends: zenity`) | **Production-tested** (`x86_64`) |
 | **Arch Linux** | Split `PKGBUILD` + `bunkerdesk.install`: `bunkerdesk` + `bunkerdesk-ui` (`systemd`, `makepkg -si`, optional `zenity` on XFCE) | **Production-tested** (`x86_64`) |
 | **Void Linux (`glibc`)** | Split `.xbps` packages + local `x86_64-repodata`: `bunkerdesk` + `bunkerdesk-ui` (`runit` `/etc/sv/bunkerd`, optional `zenity` on XFCE) | **Production-tested** (`x86_64`) |
-| **Universal FHS Linux Archive** | `bunkerdesk-pro-1.2.1-x86_64-linux.tar.gz` (`install.sh` & `uninstall.sh --purge` for `systemd`, `runit`, and `SysVinit`) | **Production-tested** (`x86_64`, `glibc >= 2.34`) |
+| **Universal FHS Linux Archive** | `bunkerdesk-pro-1.2.2-x86_64-linux.tar.gz` (`install.sh` & `uninstall.sh --purge` for `systemd`, `runit`, and `SysVinit`) | **Production-tested** (`x86_64`, `glibc >= 2.34`) |
 
 ### Split Package Design (`bunkerdesk` vs. `bunkerdesk-ui`)
 
@@ -65,7 +65,7 @@ BunkerDesk follows a hybrid **MIT Open Core + Proprietary Pro** model (`LICENSE`
 | **UI Header & Title** | N/A (CLI only) | Amber `[ UNREGISTERED ]` badge & title suffix | Green `[ PRO ]` badge with licensee & key ID |
 | **Evaluation Notices** | None | Non-blocking dialog on every 10th GUI open | **None** |
 | **Included Components** | `bunkerd`, `bunker-ipc`, `bunker-store`, `bunker` | Full suite + `bunker-ui`, `bunker top`, `bunker license` | Full suite + `bunker-ui`, `bunker top`, `bunker license` |
-| **Isolation Modes (`v1.2.1`)** | **WireGuard** (`[PQ-PSK]` aware) & **Air-Gap (`lo`-only)** | **WireGuard** (`[PQ-PSK]` aware) & **Air-Gap (`lo`-only)** | **WireGuard** (`[PQ-PSK]` aware) & **Air-Gap (`lo`-only)** |
+| **Isolation Modes (`v1.2.2`)** | **WireGuard** (`[PQ-PSK]` aware) & **Air-Gap (`lo`-only)** | **WireGuard** (`[PQ-PSK]` aware) & **Air-Gap (`lo`-only)** | **WireGuard** (`[PQ-PSK]` aware) & **Air-Gap (`lo`-only)** |
 | **IPv6 Stack Policy** | **IPv4-only** (IPv6 disabled inside bunker namespaces) | **IPv4-only** (IPv6 disabled inside bunker namespaces) | **IPv4-only** (IPv6 disabled inside bunker namespaces) |
 | **Credential Storage** | ChaCha20 `sessions.json` (`Portable Keyfile` default + `Machine-Bound`) | ChaCha20 `sessions.json` + per-bunker `Start ▾` (`MRU-4` & `.desktop` catalog) | ChaCha20 `sessions.json` + per-bunker `Start ▾` (`MRU-4` & `.desktop` catalog) |
 | **Source Code Visibility** | Public Open Core repository | Public Open Core repository (`bunkerd`, IPC, store, CLI) | Public Open Core repository (`bunkerd`, IPC, store, CLI) |
@@ -80,7 +80,7 @@ BunkerDesk follows a hybrid **MIT Open Core + Proprietary Pro** model (`LICENSE`
   * **`Portable Keyfile` by default:** New `sessions.json` (`0600`) stores default to a random 256-bit key in `~/.local/state/bunkerdesk/.vault.key` (`0600`), surviving OS reinstallations with `$HOME` backups and running cleanly on distributions without `/etc/machine-id` (Void Linux, Devuan 6), while keeping `Machine-Bound` mode available via `bunker storage set machine-bound`.
   * **Operational lifecycle & telemetry upgrades:** 128-entry RAM-only tunnel event ring buffer (`bunker events [<netns>] [--limit N] [--json]`, zero disk writes), `bunker rm <name> [--purge-data] [-f|--force]` profile removal, two-stage graceful termination (`SIGTERM` -> 3 s -> `SIGKILL`) across `bunker kill`, `bunker down`, and `bunker-ui`, plus **`[PQ-PSK]`** post-quantum preshared-key and **`[System]`** external namespace badges.
   * **DNS & runtime mount hardening:** Private read-only `/run` tree inside `bunker exec` mount namespaces (preventing host `nscd`, `systemd-resolved`, or `avahi-daemon` service restarts from re-exposing host DNS sockets), `bunker doctor` `[6/6]` audit for `RuntimeDirectoryPreserve=yes` on `nscd.service`, and scalable vector branding (`Icon=bunkerdesk`).
-* **`v1.2.1` (Current Release: Wayland Tray Bridge, Desktop UX Polish & Package Metadata Hygiene):**
+* **`v1.2.1` - `v1.2.2` (Current Release: Wayland Tray Bridge, Desktop UX Polish & Package Metadata Hygiene):**
   * **Wayland `StatusNotifierItem` system tray bridge (`bunker`):** Pure-Rust D-Bus bridge (zero new crates) started automatically alongside the per-bunker session bus when `WAYLAND_DISPLAY` is set (`BUNKERDESK_SNI_BRIDGE` override; dormant on X11). Rejects `SCM_RIGHTS` Unix FD passing and `RegisterStatusNotifierHost`, returns empty `RegisteredStatusNotifierItems`, sets `NO_AUTO_START`, and forwards only allowlisted tray/menu interfaces.
   * **`bunker-ui` workflow & 5S refinements:** `[PQ-PSK]` badges and `Post-Quantum PSK: Active (256-bit)` row metadata for both active (including `[System]`) and saved WireGuard profiles, 3-tier non-blocking WireGuard duplicate detection in `+ New Bunker`, active-bunker `DEL` confirmation (`Tear Down & Delete` vs. `Delete Profile Only`), and selectable `PID <pid>  <comm>` process labels.
   * **Packaging & commercial alignment:** Maintainer-standard package descriptions across `.deb`, `.rpm`, `PKGBUILD`, `.xbps`, Nix, and `man` pages, plus `EULA.md` `v2.5` alignment with `https://konkinetics.com`.

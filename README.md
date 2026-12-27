@@ -1,9 +1,9 @@
 # BunkerDesk
 
-> **Release Status (`v1.2.1`):** Available as split native packages (`bunkerdesk` + `bunkerdesk-ui`) for **Ubuntu, Debian & Devuan 6** (`.deb`), **Fedora 45 & RHEL** (`.rpm`, `SELinux Enforcing`), **Arch Linux** (`PKGBUILD`), and **Void Linux** (`.xbps`), alongside the declarative **NixOS (`26.05` / `26.11+`)** module and universal `.tar.gz` FHS installer supporting `systemd`, `runit`, and `SysVinit`.  
+> **Release Status (`v1.2.2`):** Available as split native packages (`bunkerdesk` + `bunkerdesk-ui`) for **Ubuntu, Debian & Devuan 6** (`.deb`), **Fedora 45 & RHEL** (`.rpm`, `SELinux Enforcing`), **Arch Linux** (`PKGBUILD`), and **Void Linux** (`.xbps`), alongside the declarative **NixOS (`26.05` / `26.11+`)** module and universal `.tar.gz` FHS installer supporting `systemd`, `runit`, and `SysVinit`.  
 > **Contact & Support:** Website (`https://konkinetics.com`) · SimpleX Chat (`https://smp19.simplex.im/a#Hv2HC6VISDuXDXDPRLkbC_BUjXoR8RlTkrimE9lfFdA`, direct inquiries) · Email (`konkinetics@proton.me`) · GitHub (`https://github.com/konkinetics/bunkerdesk`)
 
-**BunkerDesk** (`v1.2.1`) is a per-application network namespace (`CLONE_NEWNET`) and WireGuard orchestrator for Linux. It separates privileged kernel network management (`bunkerd`) from unprivileged user-space applications (`bunker exec`), confining desktop apps, CLI workloads, and background system services to dedicated IPv4 WireGuard tunnels or offline (`lo`-only) namespaces.
+**BunkerDesk** (`v1.2.2`) is a per-application network namespace (`CLONE_NEWNET`) and WireGuard orchestrator for Linux. It separates privileged kernel network management (`bunkerd`) from unprivileged user-space applications (`bunker exec`), confining desktop apps, CLI workloads, and background system services to dedicated IPv4 WireGuard tunnels or offline (`lo`-only) namespaces.
 
 ## Why Kernel Network Namespaces?
 
@@ -23,17 +23,17 @@ The codebase follows a strict Ports & Adapters privilege boundary across isolate
 
 All communication between user-space clients and `bunkerd` runs over a group-restricted **Unix Domain Socket** (`/run/bunkerdesk/daemon.sock`, mode `0660`, parent directory `0750` with an exclusive `flock` single-instance lock and symlink checks).
 
-## Quick Install (`v1.2.1`)
+## Quick Install (`v1.2.2`)
 
 Native distribution packages are split into a headless base package (`bunkerdesk`, zero GUI dependencies) and a desktop tray/dashboard add-on (`bunkerdesk-ui`):
 
 * **Ubuntu, Debian & Devuan 6 (`systemd` & `SysVinit`):**
   ```bash
-  sudo apt install ./bunkerdesk_1.2.1-1_amd64.deb ./bunkerdesk-ui_1.2.1-1_amd64.deb
+  sudo apt install ./bunkerdesk_1.2.2-1_amd64.deb ./bunkerdesk-ui_1.2.2-1_amd64.deb
   ```
 * **Fedora 45 & Red Hat Enterprise Linux (`SELinux Enforcing`):**
   ```bash
-  sudo dnf install ./bunkerdesk-1.2.1-1.x86_64.rpm ./bunkerdesk-ui-1.2.1-1.x86_64.rpm
+  sudo dnf install ./bunkerdesk-1.2.2-1.x86_64.rpm ./bunkerdesk-ui-1.2.2-1.x86_64.rpm
   ```
 * **Arch Linux:**
   ```bash
@@ -44,8 +44,8 @@ Native distribution packages are split into a headless base package (`bunkerdesk
   ```bash
   sudo xbps-install --repository=$PWD bunkerdesk bunkerdesk-ui
   ```
-* **NixOS (`26.05` / `26.11+`):** Enable `services.bunkerdesk` from the `v1.2.1` flake or module (`edition = "pro"` or `"open-core"`, plus 1-line `confinedServices`).
-* **Universal FHS Archive (`.tar.gz`):** Extract `bunkerdesk-pro-1.2.1-x86_64-linux.tar.gz` and run `sudo ./install.sh --autostart` (or `sudo ./install.sh` on headless servers).
+* **NixOS (`26.05` / `26.11+`):** Enable `services.bunkerdesk` from the `v1.2.2` flake or module (`edition = "pro"` or `"open-core"`, plus 1-line `confinedServices`).
+* **Universal FHS Archive (`.tar.gz`):** Extract `bunkerdesk-pro-1.2.2-x86_64-linux.tar.gz` and run `sudo ./install.sh --autostart` (or `sudo ./install.sh` on headless servers).
 
 After installing on standard Linux distributions, log out and log back in once so your session picks up the `bunkerdesk` group, then run `bunker doctor`. See [`docs/INSTALL.md`](docs/INSTALL.md) for full platform details.
 
@@ -119,7 +119,7 @@ BunkerDesk uses a **MIT Open Core + Proprietary Pro** model:
 
 ## Roadmap (`v1.1.0` -> `v2.0.0`)
 
-* **`v1.2.0` - `v1.2.1` (Current):** Split native `.deb`, `.rpm`, `PKGBUILD`, and `.xbps` packages (`bunkerdesk` + `bunkerdesk-ui`), `systemd` / `runit` / `SysVinit` service support, `Portable Keyfile` (`.vault.key`) storage by default, pure-Rust Wayland `StatusNotifierItem` system tray bridge in `bunker exec`, 128-event RAM ring buffer (`bunker events`), `bunker rm` profile management, two-stage graceful termination (`SIGTERM` -> 3 s -> `SIGKILL`), `[PQ-PSK]` (active and saved profiles) and `[System]` indicators, WireGuard duplicate detection and active-bunker `DEL` workflow in `bunker-ui`, and private read-only `/run` DNS socket isolation with `bunker doctor` `[6/6]` `nscd` checks.
+* **`v1.2.0` - `v1.2.2` (Current):** Split native `.deb`, `.rpm`, `PKGBUILD`, and `.xbps` packages (`bunkerdesk` + `bunkerdesk-ui`), `systemd` / `runit` / `SysVinit` service support, `Portable Keyfile` (`.vault.key`) storage by default, pure-Rust Wayland `StatusNotifierItem` system tray bridge in `bunker exec`, 128-event RAM ring buffer (`bunker events`), `bunker rm` profile management, two-stage graceful termination (`SIGTERM` -> 3 s -> `SIGKILL`), `[PQ-PSK]` (active and saved profiles) and `[System]` indicators, WireGuard duplicate detection and active-bunker `DEL` workflow in `bunker-ui`, and private read-only `/run` DNS socket isolation with `bunker doctor` `[6/6]` `nscd` checks.
 * **`v1.3.0` (Planned: Guarded Sandbox for AI Agents & Development):** Linux kernel **Landlock LSM** single-folder filesystem jail (`bunker exec --jail <dir>`), in-bunker DNS + dynamic `nftables` domain allow-list without TLS MITM, and direct no-VPN **`BunkerMode::Clearnet`** marked with a high-contrast **`DIRECT / REAL IP`** indicator for local filesystem and domain-allow-list confinement without a VPN config.
 * **`v2.0.0` (Planned Major: Dynamic Primary Desktop Session Bunker):** Runs the primary graphical desktop session inside a managed `netns: desktop` namespace under always-on VPN (with live *Clearnet Sandbox* <-> *Shield Active* switching without restarting open apps), paired with dedicated **`BunkerMode::Clearnet`** (**`DIRECT / REAL IP`**) bypass bunkers for online banking and strict anti-VPN services.
 
